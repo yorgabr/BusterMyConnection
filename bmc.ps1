@@ -2,8 +2,7 @@
 
 <#PSScriptInfo
 
-.VERSION 3.2.0
-.GUID 7c9e6a2b-4f1d-4e3a-9b8c-2d5f6a1e0c3d
+.VERSION 3.3.0
 .AUTHOR Yorga Babuscan
 .COMPANYNAME Yorga Babuscan
 .COPYRIGHT (c) Yorga Babuscan <yorgabr@gmail.com>. All rights reserved.
@@ -14,7 +13,6 @@
 .EXTERNALMODULEDEPENDENCIES
 .REQUIREDSCRIPTS
 .EXTERNALSCRIPTDEPENDENCIES
-.RELEASENOTES Adds first-run Nexus auto-discovery (inherits from npm/pip/uv configs, then interactive fallback with Nexus REST API introspection), -Version/-Help switches, invariant Direct-Access to Nexus-off, and silenced native tool output.
 #>
 
 <#
@@ -36,6 +34,10 @@
     8. First-run Nexus auto-discovery (inherits from existing npm/pip/uv config; interactive
        fallback with Sonatype Nexus REST API introspection).
 
+.PARAMETER Command
+    Optional subcommand. Supports 'status' (e.g. `bmc status`) to report current scenario,
+    Px Proxy status, and related proxy/Nexus environment variables.
+
 .PARAMETER JustCheck
     Executes in read-only diagnostic mode. Never creates or mutates the configuration file.
 
@@ -45,6 +47,18 @@
 
 .PARAMETER Port
     Specifies the local listening port for Px Proxy. Default is 3128.
+
+.PARAMETER LogLevel
+    Specifies the --log level passed to Px Proxy. Default is 4.
+
+.PARAMETER IdleSeconds
+    Specifies the --idle timeout in seconds passed to Px Proxy. Default is 600.
+
+.PARAMETER SockTimeoutSeconds
+    Specifies the --socktimeout value in seconds passed to Px Proxy. Default is 600.
+
+.PARAMETER Force
+    Forces a specific connection mode ('proxy' or 'direct'), overriding scenario/PAC orchestration.
 
 .PARAMETER SkipToolCheck
     Skips the post-configuration access check of Git, Scoop, npm and uv.
@@ -64,11 +78,22 @@
     bmc
 
 .EXAMPLE
+    bmc status
+
+.EXAMPLE
+    bmc -Force direct
+
+.EXAMPLE
     bmc -JustCheck
 #>
 
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
+    # Optional positional subcommand (e.g. `bmc status`).
+    [Parameter(Position = 0)]
+    [ValidateSet('status')]
+    [string] $Command,
+
     # Read-only diagnostic mode. Alias -Check mirrors the common POSIX intent of a dry inspection.
     [Alias('Check')]
     [switch] $JustCheck,
@@ -79,6 +104,17 @@ param(
     # Local Px listening port. -p is the conventional one-letter alias for a port.
     [Alias('p')]
     [int] $Port = 3128,
+
+    # Px Proxy CLI runtime flags.
+    [int] $LogLevel = 4,
+
+    [int] $IdleSeconds = 600,
+
+    [int] $SockTimeoutSeconds = 600,
+
+    # Force connection mode ('proxy' or 'direct').
+    [ValidateSet('proxy', 'direct')]
+    [string] $Force,
 
     # Explicit config path override. -c is the conventional one-letter alias for a config file.
     [Alias('c')]
@@ -96,7 +132,7 @@ param(
 )
 
 # Global Constants & Paths
-$SCRIPT_VERSION = '3.2.0'
+$SCRIPT_VERSION = '3.3.0'
 $BmcAppDataPath = Join-Path -Path $env:LOCALAPPDATA -ChildPath 'bmc'
 $StateFilePath   = Join-Path -Path $BmcAppDataPath -ChildPath 'state.json'
 $ConfigFilePath  = Join-Path -Path $BmcAppDataPath -ChildPath 'bmc.config.json'
@@ -150,9 +186,12 @@ function Get-BmcTemplateConfig {
             Home   = [ordered]@{ proxy = 'none'; nexus = $false }
         }
         proxy = [ordered]@{
-            overrideUrl = 'http://127.0.0.1:3128'
-            noProxy     = 'localhost,127.0.0.1,.corp.example.com'
-            probeUrl    = 'https://pypi.org'
+            overrideUrl        = 'http://127.0.0.1:3128'
+            noProxy            = 'localhost,127.0.0.1,.corp.example.com'
+            probeUrl           = 'https://pypi.org'
+            logLevel           = 4
+            idleSeconds        = 600
+            sockTimeoutSeconds = 600
         }
         nexus = [ordered]@{
             pypiIndexUrl   = 'https://nexus.corp.example.com/repository/pypi-group/simple'
@@ -893,6 +932,35 @@ function Install-BmcPxProxy {
     return $newPath
 }
 
+function Get-BmcPxArgument {
+    <#
+    .SYNOPSIS
+        Builds the CLI argument array passed to px.exe.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]
+        [string] $PacUrl,
+
+        [Parameter(Mandatory = $true)]
+        [int] $LocalPort,
+
+        [int] $LogLevel = 4,
+
+        [int] $IdleSeconds = 600,
+
+        [int] $SockTimeoutSeconds = 600
+    )
+
+    return @(
+        "--pac=$PacUrl",
+        "--listen=127.0.0.1",
+        "--port=$LocalPort",
+        "--log=$LogLevel",
+        "--idle=$IdleSeconds",
+        "--socktimeout=$SockTimeoutSeconds"
+    )
+}
+
 # Health Checks
 function Test-BmcHttpAccess {
     <#
@@ -1225,6 +1293,71 @@ function Restore-BmcProxyEnvironment {
     Set-BmcToolProxy -ProxyUrl $localProxyUrl
 }
 
+# Status Mode
+function Get-BmcStatusReport {
+    param(
+        [int] $TargetPort = 3128,
+        [string] $Path = $ConfigFilePath
+    )
+
+    $config   = Get-BmcConfig -Path $Path
+    $pacUrl   = Get-BmcPacUrlFromRegistry
+    $scenario = Get-BmcScenario -Config $config -PacUrl $pacUrl
+    $pxPath   = Get-BmcPxBinaryPath
+    $pxProc   = Get-BmcRunningPxProcess -TargetPort $TargetPort
+
+    $envVars = @(
+        'HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy',
+        'ALL_PROXY', 'all_proxy', 'NO_PROXY', 'no_proxy',
+        'UV_INDEX_URL', 'PIP_INDEX_URL'
+    )
+    $envMap = [ordered]@{}
+    foreach ($name in $envVars) {
+        $envMap[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+    }
+
+    $pxRunning = [bool]$pxProc
+    $pxPids    = if ($pxProc) { @($pxProc | ForEach-Object { $_.Id }) } else { @() }
+
+    return [PSCustomObject]@{
+        Scenario        = $scenario
+        PxRunning       = $pxRunning
+        PxPids          = $pxPids
+        PxPort          = $TargetPort
+        PxBinaryPath    = $pxPath
+        EnvironmentVars = [PSCustomObject]$envMap
+    }
+}
+
+function Invoke-BmcStatus {
+    param(
+        [int] $TargetPort = 3128,
+        [string] $Path = $ConfigFilePath
+    )
+
+    $status = Get-BmcStatusReport -TargetPort $TargetPort -Path $Path
+
+    Out-Info "--- BusterMyConnection v$SCRIPT_VERSION [Status] ---"
+    Out-Info "Current scenario: $($status.Scenario)"
+
+    if ($status.PxRunning) {
+        Out-Succ "Px Proxy: running on port $($status.PxPort) (PID: $($status.PxPids -join ', '))"
+    } else {
+        Out-Warn "Px Proxy: stopped on port $($status.PxPort)"
+    }
+    if ($status.PxBinaryPath) {
+        Out-Info "Px Proxy binary: $($status.PxBinaryPath)"
+    }
+
+    Out-Info "Environment variables:"
+    foreach ($prop in $status.EnvironmentVars.PSObject.Properties) {
+        $valDisplay = if ([string]::IsNullOrEmpty($prop.Value)) { '<unset>' } else { $prop.Value }
+        Out-Info "  $($prop.Name) = $valDisplay"
+    }
+
+    return $status
+}
+
 # Diagnostic Check Mode
 function Invoke-BmcDiagnosticCheck {
     param([int] $TargetPort = 3128)
@@ -1279,6 +1412,10 @@ function Start-BmcOrchestration {
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
         [int] $LocalPort = 3128,
+        [int] $LogLevel = 4,
+        [int] $IdleSeconds = 600,
+        [int] $SockTimeoutSeconds = 600,
+        [string] $ForceMode,
         [string] $ConfigPath = $ConfigFilePath,
         [switch] $SkipToolCheck
     )
@@ -1309,6 +1446,19 @@ function Start-BmcOrchestration {
     # 0b. Load configuration (reads the file just materialised, or a preexisting one).
     $config = Get-BmcConfig -Path $ConfigPath
     Out-Info "Configuration loaded from $ConfigPath"
+
+    $effectiveLogLevel = if ($PSBoundParameters.ContainsKey('LogLevel')) { $LogLevel }
+        elseif ($config.proxy -and ($null -ne $config.proxy.logLevel)) { [int]$config.proxy.logLevel }
+        else { 4 }
+
+    $effectiveIdle = if ($PSBoundParameters.ContainsKey('IdleSeconds')) { $IdleSeconds }
+        elseif ($config.proxy -and ($null -ne $config.proxy.idleSeconds)) { [int]$config.proxy.idleSeconds }
+        else { 600 }
+
+    $effectiveSockTimeout = if ($PSBoundParameters.ContainsKey('SockTimeoutSeconds')) { $SockTimeoutSeconds }
+        elseif ($config.proxy -and ($null -ne $config.proxy.sockTimeoutSeconds)) { [int]$config.proxy.sockTimeoutSeconds }
+        else { 600 }
+
     $scenario = Get-BmcScenario -Config $config -PacUrl $pacUrl
     Out-Info "Detected network scenario: $scenario"
     $scenarioConfig = $config.scenarios.$scenario
@@ -1319,6 +1469,44 @@ function Start-BmcOrchestration {
         if (-not $Skip) {
             $null = Test-BmcToolAccess -Config $config -ProxyUrl $EffectiveProxy -NexusEnabled $NexusOn
         }
+    }
+
+    if ($ForceMode -eq 'direct') {
+        Out-Info "Forced mode: direct."
+        Enable-BmcDirectAccess
+        Set-BmcNexusConfig -Config $config -Enabled $false
+        & $checkTools '' $false $SkipToolCheck.IsPresent
+        return
+    }
+
+    if ($ForceMode -eq 'proxy') {
+        Out-Info "Forced mode: proxy."
+        $targetPac = if ($pacUrl) { $pacUrl } else { '' }
+        $pxBinary = Install-BmcPxProxy
+        $pxProcess = Get-BmcRunningPxProcess -TargetPort $LocalPort
+        if (-not $pxProcess) {
+            Out-Info "Starting Px Proxy process..."
+            $startArgs = Get-BmcPxArgument -PacUrl $targetPac -LocalPort $LocalPort `
+                -LogLevel $effectiveLogLevel -IdleSeconds $effectiveIdle -SockTimeoutSeconds $effectiveSockTimeout
+            Start-Process -FilePath $pxBinary -ArgumentList $startArgs -WindowStyle Hidden
+            Start-Sleep -Seconds 2
+
+            $pxProcess = Get-BmcRunningPxProcess -TargetPort $LocalPort
+            if (-not $pxProcess) {
+                Out-Err "Failed to start Px Proxy."
+                Enable-BmcDirectAccess
+                Set-BmcNexusConfig -Config $config -Enabled $false
+                & $checkTools '' $false $SkipToolCheck.IsPresent
+                return
+            }
+        }
+
+        Out-Succ "Px Proxy is running and operational."
+        Restore-BmcProxyEnvironment -LocalPort $LocalPort
+        $nexusEnabled = if ($scenarioConfig) { [bool]$scenarioConfig.nexus } else { $false }
+        Set-BmcNexusConfig -Config $config -Enabled $nexusEnabled
+        & $checkTools "http://127.0.0.1:$LocalPort" $nexusEnabled $SkipToolCheck.IsPresent
+        return
     }
 
     # 1. Corporate PAC File from the Windows Registry
@@ -1364,7 +1552,8 @@ function Start-BmcOrchestration {
     $pxProcess = Get-BmcRunningPxProcess -TargetPort $LocalPort
     if (-not $pxProcess) {
         Out-Info "Starting Px Proxy process with direct PAC file support..."
-        $startArgs = @("--pac=$pacUrl", "--listen=127.0.0.1", "--port=$LocalPort")
+        $startArgs = Get-BmcPxArgument -PacUrl $pacUrl -LocalPort $LocalPort `
+            -LogLevel $effectiveLogLevel -IdleSeconds $effectiveIdle -SockTimeoutSeconds $effectiveSockTimeout
         Start-Process -FilePath $pxBinary -ArgumentList $startArgs -WindowStyle Hidden
         Start-Sleep -Seconds 2
 
@@ -1411,11 +1600,29 @@ if ($Help) {
 }
 
 # Core Logic Execution Entrypoint
-if ($JustCheck) {
+if ($Command -eq 'status') {
+    $statusArgs = @{ TargetPort = $Port }
+    if ($ConfigPath) {
+        $statusArgs['Path'] = $ConfigPath
+    }
+    $null = Invoke-BmcStatus @statusArgs
+} elseif ($JustCheck) {
     Invoke-BmcDiagnosticCheck -TargetPort $Port
 } else {
     try {
-        $orchestrationArgs = @{ LocalPort = $Port; SkipToolCheck = $SkipToolCheck.IsPresent }
+        $orchestrationArgs = @{
+            LocalPort          = $Port
+            SkipToolCheck      = $SkipToolCheck.IsPresent
+            LogLevel           = $LogLevel
+            IdleSeconds        = $IdleSeconds
+            SockTimeoutSeconds = $SockTimeoutSeconds
+        }
+        if ($PSBoundParameters.ContainsKey('LogLevel'))           { $orchestrationArgs['LogLevel'] = $LogLevel }
+        if ($PSBoundParameters.ContainsKey('IdleSeconds'))        { $orchestrationArgs['IdleSeconds'] = $IdleSeconds }
+        if ($PSBoundParameters.ContainsKey('SockTimeoutSeconds')) { $orchestrationArgs['SockTimeoutSeconds'] = $SockTimeoutSeconds }
+        if ($Force) {
+            $orchestrationArgs['ForceMode'] = $Force
+        }
         if ($ConfigPath) {
             $orchestrationArgs['ConfigPath'] = $ConfigPath
         }

@@ -390,6 +390,18 @@ Describe 'BusterMyConnection (bmc) - Unit Test Suite' {
         }
     }
 
+    Context 'Get-BmcPxArgument' {
+        It 'Includes --log=4 --idle=600 --socktimeout=600 by default' {
+            $argsList = Get-BmcPxArgument -PacUrl 'http://pac.corp.local/proxy.pac' -LocalPort 3128
+            $argsList | Should -Contain '--pac=http://pac.corp.local/proxy.pac'
+            $argsList | Should -Contain '--listen=127.0.0.1'
+            $argsList | Should -Contain '--port=3128'
+            $argsList | Should -Contain '--log=4'
+            $argsList | Should -Contain '--idle=600'
+            $argsList | Should -Contain '--socktimeout=600'
+        }
+    }
+
     Context 'Test-BmcHttpAccess' {
         It 'Reports failure with a detail message when the endpoint refuses the connection' {
             $result = Test-BmcHttpAccess -Url 'http://127.0.0.1:65534/' -TimeoutSeconds 1
@@ -773,6 +785,31 @@ Describe 'BusterMyConnection (bmc) - Unit Test Suite' {
         }
     }
 
+    Context 'Get-BmcStatusReport and Invoke-BmcStatus' {
+        It 'Reports scenario, Px Proxy state, and related environment variables' {
+            Mock Get-BmcConfig { return (Get-BmcTemplateConfig | ConvertTo-Json -Depth 6 | ConvertFrom-Json) }
+            Mock Get-BmcPacUrlFromRegistry { return 'http://pac.corp.local/proxy.pac' }
+            Mock Get-BmcScenario { return 'Office' }
+            Mock Get-BmcPxBinaryPath { return 'C:\scoop\apps\px\current\px.exe' }
+            Mock Get-BmcRunningPxProcess { return [PSCustomObject]@{ Id = 4321; ProcessName = 'px' } }
+
+            [Environment]::SetEnvironmentVariable('HTTP_PROXY', 'http://127.0.0.1:3128', 'Process')
+            [Environment]::SetEnvironmentVariable('UV_INDEX_URL', 'https://nexus.corp.example.com/repository/pypi-group/simple', 'Process')
+            try {
+                $report = Invoke-BmcStatus -TargetPort 3128
+                $report.Scenario | Should -Be 'Office'
+                $report.PxRunning | Should -Be $true
+                $report.PxPids | Should -Contain 4321
+                $report.EnvironmentVars.HTTP_PROXY | Should -Be 'http://127.0.0.1:3128'
+                $report.EnvironmentVars.UV_INDEX_URL | Should -Be 'https://nexus.corp.example.com/repository/pypi-group/simple'
+            }
+            finally {
+                [Environment]::SetEnvironmentVariable('HTTP_PROXY', $null, 'Process')
+                [Environment]::SetEnvironmentVariable('UV_INDEX_URL', $null, 'Process')
+            }
+        }
+    }
+
     Context 'State Management and Environment Variables (Simulated I/O)' {
         BeforeEach {
             $script:testAppDataPath = Join-Path -Path $TestDrive -ChildPath 'bmc'
@@ -845,7 +882,7 @@ Describe 'BusterMyConnection (bmc) - Unit Test Suite' {
             Should -Invoke Enable-BmcDirectAccess -Exactly 1
         }
 
-        It 'Initializes Px Proxy by passing CLI parameters directly (--pac)' {
+        It 'Initializes Px Proxy by passing CLI parameters directly (--pac, --log, --idle, --socktimeout)' {
             Mock Get-BmcPacUrlFromRegistry { return 'http://pac.corp.local/proxy.pac' }
             Mock Test-BmcPacEndpoint { return $true }
             Mock Install-BmcPxProxy { return 'C:\scoop\apps\px\current\px.exe' }
@@ -867,9 +904,33 @@ Describe 'BusterMyConnection (bmc) - Unit Test Suite' {
                 $FilePath -eq 'C:\scoop\apps\px\current\px.exe' -and
                 $ArgumentList -contains '--pac=http://pac.corp.local/proxy.pac' -and
                 $ArgumentList -contains '--listen=127.0.0.1' -and
-                $ArgumentList -contains '--port=3128'
+                $ArgumentList -contains '--port=3128' -and
+                $ArgumentList -contains '--log=4' -and
+                $ArgumentList -contains '--idle=600' -and
+                $ArgumentList -contains '--socktimeout=600'
             }
             Should -Invoke Restore-BmcProxyEnvironment -Exactly 1
+        }
+
+        It 'Supports forcing direct mode via -ForceMode direct' {
+            Mock Enable-BmcDirectAccess {}
+
+            Start-BmcOrchestration -LocalPort 3128 -ForceMode 'direct'
+
+            Should -Invoke Enable-BmcDirectAccess -Exactly 1
+            Should -Invoke Set-BmcNexusConfig -Times 1 -Exactly -ParameterFilter { $Enabled -eq $false }
+        }
+
+        It 'Supports forcing proxy mode via -ForceMode proxy' {
+            Mock Get-BmcPacUrlFromRegistry { return $null }
+            Mock Install-BmcPxProxy { return 'C:\scoop\apps\px\current\px.exe' }
+            Mock Get-BmcRunningPxProcess { return [PSCustomObject]@{ Id = 1010 } }
+            Mock Restore-BmcProxyEnvironment {}
+
+            Start-BmcOrchestration -LocalPort 3128 -ForceMode 'proxy'
+
+            Should -Invoke Restore-BmcProxyEnvironment -Exactly 1
+            Should -Invoke Set-BmcNexusConfig -Times 1 -Exactly -ParameterFilter { $Enabled -eq $true }
         }
 
         It 'Checks tool access through the local proxy after configuring the environment' {
