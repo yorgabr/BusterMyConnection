@@ -700,6 +700,8 @@ Describe 'BusterMyConnection (bmc) - Unit Test Suite' {
     }
 
     Context 'Test-BmcToolAccess' {
+        # -ThrottleLimit 1 keeps the probes in this runspace: Pester mocks do not reach the
+        # separate runspaces that the parallel path uses.
         BeforeEach {
             $script:cfg = Get-BmcTemplateConfig | ConvertTo-Json -Depth 6 | ConvertFrom-Json
             Mock Get-Command { return [PSCustomObject]@{ Name = $Name } } -ParameterFilter { $Name -in @('git', 'npm', 'uv', 'scoop') }
@@ -708,7 +710,7 @@ Describe 'BusterMyConnection (bmc) - Unit Test Suite' {
         }
 
         It 'Checks every available tool through the proxy against the public targets when Nexus is off' {
-            $results = Test-BmcToolAccess -Config $script:cfg -ProxyUrl 'http://127.0.0.1:3128' -NexusEnabled $false
+            $results = Test-BmcToolAccess -Config $script:cfg -ProxyUrl 'http://127.0.0.1:3128' -NexusEnabled $false -ThrottleLimit 1
 
             @($results).Count | Should -Be 4
             @($results | Where-Object { -not $_.Success }).Count | Should -Be 0
@@ -727,7 +729,7 @@ Describe 'BusterMyConnection (bmc) - Unit Test Suite' {
         }
 
         It 'Targets the Nexus mirrors when Nexus is enabled' {
-            $null = Test-BmcToolAccess -Config $script:cfg -ProxyUrl 'http://127.0.0.1:3128' -NexusEnabled $true
+            $null = Test-BmcToolAccess -Config $script:cfg -ProxyUrl 'http://127.0.0.1:3128' -NexusEnabled $true -ThrottleLimit 1
 
             Should -Invoke Invoke-BmcCli -Times 1 -Exactly -ParameterFilter {
                 $Tool -eq 'npm' -and $Arguments -contains 'https://nexus.corp.example.com/repository/npm-group/'
@@ -738,7 +740,7 @@ Describe 'BusterMyConnection (bmc) - Unit Test Suite' {
         }
 
         It 'Probes without proxy in Direct Access' {
-            $null = Test-BmcToolAccess -Config $script:cfg -ProxyUrl '' -NexusEnabled $false
+            $null = Test-BmcToolAccess -Config $script:cfg -ProxyUrl '' -NexusEnabled $false -ThrottleLimit 1
 
             Should -Invoke Test-BmcHttpAccess -Times 2 -Exactly -ParameterFilter { -not $ProxyUrl }
         }
@@ -746,7 +748,7 @@ Describe 'BusterMyConnection (bmc) - Unit Test Suite' {
         It 'Reports the failing tool and warns' {
             Mock Invoke-BmcCli { return 128 } -ParameterFilter { $Tool -eq 'git' }
 
-            $results = Test-BmcToolAccess -Config $script:cfg -ProxyUrl 'http://127.0.0.1:3128'
+            $results = Test-BmcToolAccess -Config $script:cfg -ProxyUrl 'http://127.0.0.1:3128' -ThrottleLimit 1
 
             @($results | Where-Object { -not $_.Success }).Tool | Should -Be 'Git'
             Should -Invoke Out-Warn -Times 2 -Exactly   # the Git line and the summary
@@ -755,9 +757,202 @@ Describe 'BusterMyConnection (bmc) - Unit Test Suite' {
         It 'Warns when no supported tool is installed' {
             Mock Get-Command { return $null } -ParameterFilter { $Name -in @('git', 'npm', 'uv', 'scoop') }
 
-            $results = Test-BmcToolAccess -Config $script:cfg
+            $results = Test-BmcToolAccess -Config $script:cfg -ThrottleLimit 1
             @($results).Count | Should -Be 0
             Should -Invoke Out-Warn -Times 1 -Exactly
+        }
+    }
+
+    Context 'Invoke-BmcParallel' {
+        It 'Returns one result per item in input order, whatever order they finish in' {
+            $results = Invoke-BmcParallel -ScriptBlock {
+                param($n)
+                Start-Sleep -Milliseconds (200 * $n)
+                $n * 10
+            } -InputObject @(3, 1, 2)
+
+            $results.Input  | Should -Be @(3, 1, 2)
+            $results.Output | Should -Be @(30, 10, 20)
+        }
+
+        It 'Runs the items concurrently' {
+            $results = Invoke-BmcParallel -ScriptBlock {
+                param($n)
+                $start = Get-Date
+                Start-Sleep -Milliseconds 2000
+                [PSCustomObject]@{ Start = $start; End = Get-Date }
+            } -InputObject @(1, 2, 3) -ThrottleLimit 3
+
+            # Sort-Object, not Measure-Object: Measure-Object in Windows PowerShell 5.1 only
+            # computes Maximum/Minimum for numbers, not for [datetime].
+            $latestStart = $results.Output.Start | Sort-Object | Select-Object -Last 1
+            $earliestEnd = $results.Output.End | Sort-Object | Select-Object -First 1
+            $latestStart | Should -BeLessThan $earliestEnd
+        }
+
+        It 'Captures console output per item instead of printing it' {
+            Mock Write-Host {}
+
+            $results = Invoke-BmcParallel -ScriptBlock { param($n) Write-Host "item $n" } -InputObject @(1, 2)
+
+            Should -Invoke Write-Host -Times 0 -Exactly
+            $results[0].Log.MessageData.Message | Should -Be 'item 1'
+            $results[1].Log.MessageData.Message | Should -Be 'item 2'
+        }
+
+        It 'Reports a failing item without affecting the others' {
+            $results = Invoke-BmcParallel -ScriptBlock {
+                param($n)
+                if ($n -eq 1) { throw 'boom' }
+                'ok'
+            } -InputObject @(1, 2)
+
+            $results[0].Error  | Should -Match 'boom'
+            $results[0].Output | Should -BeNullOrEmpty
+            $results[1].Output | Should -Be 'ok'
+            $results[1].Error  | Should -BeNullOrEmpty
+        }
+
+        It 'Stops items that pass the deadline and flags them as timed out' {
+            $results = Invoke-BmcParallel -ScriptBlock {
+                param($n)
+                if ($n -eq 2) { Start-Sleep -Seconds 30 }
+                'ok'
+            } -InputObject @(1, 2) -TimeoutSeconds 2
+
+            $results[0].TimedOut | Should -Be $false
+            $results[1].TimedOut | Should -Be $true
+            $results[1].Error    | Should -Match 'timed out'
+        }
+
+        It 'Copies the listed bmc functions and shares the DEBUG switch with the workers' {
+            Set-BmcDebugMode -Enabled $true
+            try {
+                $results = Invoke-BmcParallel -ScriptBlock {
+                    param($text)
+                    Out-Debug "worker got $text"
+                    Hide-BmcSecret -Text $text
+                } -InputObject @('http://u:p@h/', 'PX_PASSWORD=x') -FunctionName @('Out-Debug', 'Hide-BmcSecret', 'Test-BmcDebugMode')
+            }
+            finally {
+                Set-BmcDebugMode -Enabled $false
+            }
+
+            $results[0].Output | Should -Be 'http://***:***@h/'
+            $results[1].Output | Should -Be 'PX_PASSWORD=***'
+            $results[0].Log.MessageData.Message | Should -Match '^\[DEBUG\] .* worker got http://\*\*\*:\*\*\*@h/$'
+        }
+
+        It 'Runs in-process (where mocks apply) when -ThrottleLimit is 1' {
+            Mock Hide-BmcSecret { 'mocked' }
+
+            $results = Invoke-BmcParallel -ScriptBlock { param($x) Hide-BmcSecret -Text $x } -InputObject @('a', 'b') -ThrottleLimit 1
+
+            $results.Output | Should -Be @('mocked', 'mocked')
+            @($results[0].Log).Count | Should -Be 0
+        }
+
+        It 'Returns an empty array for empty input' {
+            @(Invoke-BmcParallel -ScriptBlock { 1 } -InputObject @()).Count | Should -Be 0
+        }
+    }
+
+    Context 'Write-BmcCapturedLog' {
+        It 'Replays captured Write-Host records with their text and color' {
+            $results = Invoke-BmcParallel -ScriptBlock {
+                param($n)
+                Write-Host "line $n" -ForegroundColor Yellow
+            } -InputObject @(1, 2)
+            Mock Write-Host {}
+
+            Write-BmcCapturedLog -Record $results[0].Log
+
+            Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter {
+                $Object -eq 'line 1' -and $ForegroundColor -eq 'Yellow'
+            }
+        }
+
+        It 'Accepts null and empty input' {
+            Mock Write-Host {}
+
+            Write-BmcCapturedLog -Record $null
+            Write-BmcCapturedLog -Record @()
+
+            Should -Invoke Write-Host -Times 0 -Exactly
+        }
+    }
+
+    Context 'Test-BmcToolAccess (parallel wiring)' {
+        BeforeEach {
+            $script:cfg = Get-BmcTemplateConfig | ConvertTo-Json -Depth 6 | ConvertFrom-Json
+            Mock Get-Command { return [PSCustomObject]@{ Name = $Name } } -ParameterFilter { $Name -in @('git', 'npm', 'uv', 'scoop') }
+            Mock Write-BmcCapturedLog {}
+        }
+
+        It 'Runs the probes through Invoke-BmcParallel with the functions the workers need' {
+            Mock Invoke-BmcParallel {
+                foreach ($item in $InputObject) {
+                    [PSCustomObject]@{ Input = $item; Output = [PSCustomObject]@{ Success = $true; Detail = 'ok'; ElapsedMs = 1 }; Error = $null; TimedOut = $false; Log = @() }
+                }
+            }
+
+            $results = Test-BmcToolAccess -Config $script:cfg
+
+            Should -Invoke Invoke-BmcParallel -Times 1 -Exactly -ParameterFilter {
+                $ThrottleLimit -eq 4 -and
+                $FunctionName -contains 'Invoke-BmcCli' -and $FunctionName -contains 'Test-BmcHttpAccess' -and
+                @($InputObject).Count -eq 4
+            }
+            $results.Tool | Should -Be @('Git', 'npm', 'uv', 'Scoop')
+        }
+
+        It 'Reports a timed-out or failed worker as a failed tool' {
+            Mock Invoke-BmcParallel {
+                foreach ($item in $InputObject) {
+                    if ($item.Tool -eq 'Git') {
+                        [PSCustomObject]@{ Input = $item; Output = $null; Error = 'timed out after 40s'; TimedOut = $true; Log = @() }
+                    } else {
+                        [PSCustomObject]@{ Input = $item; Output = [PSCustomObject]@{ Success = $true; Detail = 'ok'; ElapsedMs = 1 }; Error = $null; TimedOut = $false; Log = @() }
+                    }
+                }
+            }
+
+            $results = Test-BmcToolAccess -Config $script:cfg
+
+            $git = $results | Where-Object { $_.Tool -eq 'Git' }
+            $git.Success | Should -Be $false
+            $git.Detail  | Should -Be 'timed out after 40s'
+        }
+
+        It 'Replays each worker log as one block, in tool order' {
+            Mock Invoke-BmcParallel {
+                foreach ($item in $InputObject) {
+                    [PSCustomObject]@{ Input = $item; Output = [PSCustomObject]@{ Success = $true; Detail = 'ok'; ElapsedMs = 1 }; Error = $null; TimedOut = $false; Log = @("log of $($item.Tool)") }
+                }
+            }
+            $script:replayed = New-Object System.Collections.Generic.List[string]
+            Mock Write-BmcCapturedLog { $script:replayed.Add("$Record") }
+
+            $null = Test-BmcToolAccess -Config $script:cfg
+
+            $script:replayed | Should -Be @('log of Git', 'log of npm', 'log of uv', 'log of Scoop')
+        }
+
+        It 'Restores GIT_TERMINAL_PROMPT after the batch' {
+            $env:GIT_TERMINAL_PROMPT = 'previous'
+            Mock Invoke-BmcParallel {
+                $script:promptDuringRun = $env:GIT_TERMINAL_PROMPT
+                @()
+            }
+
+            try {
+                $null = Test-BmcToolAccess -Config $script:cfg
+                $script:promptDuringRun   | Should -Be '0'
+                $env:GIT_TERMINAL_PROMPT | Should -Be 'previous'
+            }
+            finally {
+                Remove-Item -Path Env:\GIT_TERMINAL_PROMPT -ErrorAction SilentlyContinue
+            }
         }
     }
 

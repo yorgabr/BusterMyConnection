@@ -1475,6 +1475,181 @@ function Test-BmcPacEndpoint {
     return [bool](Test-BmcHttpAccess -Url $PacUrl -TimeoutSeconds $TimeoutSeconds).Success
 }
 
+function Invoke-BmcParallel {
+    <#
+    .SYNOPSIS
+        Runs a script block once per input item, concurrently, and returns one result per item in
+        INPUT order, with everything the item wrote to the console captured instead of printed.
+    .DESCRIPTION
+        Windows PowerShell 5.1 has no ForEach-Object -Parallel, so this uses a RunspacePool: one
+        in-process runspace per concurrent item (no new powershell.exe, unlike Start-Job).
+
+        Logging stays ordered because the runspaces get NO host: Write-Host inside a worker (and
+        therefore Out-Info/Out-Debug) lands in that worker's Information stream instead of the
+        console. The caller replays each item's records afterwards with Write-BmcCapturedLog, so
+        lines from different items never interleave and each keeps the timestamp it was written.
+
+        Runspaces start empty: the bmc functions the script block needs are listed in
+        -FunctionName and copied in, and the DEBUG switch and clock are shared with them.
+
+        Falls back to sequential, in-process execution (live console output, Pester mocks apply)
+        when -ThrottleLimit is 1 or less, when there is a single item, when the session is not in
+        FullLanguage mode (e.g. AppLocker/WDAC Constrained Language) or when the pool cannot be
+        created.
+    .OUTPUTS
+        PSCustomObject per item: Input, Output, Error (string or $null), TimedOut, Log
+        (InformationRecord[]; empty when the item ran sequentially).
+    #>
+    param(
+        [Parameter(Mandatory = $true)]
+        [scriptblock] $ScriptBlock,
+
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyCollection()]
+        [object[]] $InputObject,
+
+        [int] $ThrottleLimit = 4,
+
+        [string[]] $FunctionName = @(),
+
+        # Overall deadline for the whole batch; items still running are stopped and reported.
+        [int] $TimeoutSeconds = 60
+    )
+
+    $items = @($InputObject)
+    if ($items.Count -eq 0) {
+        return @()
+    }
+
+    $newResult = {
+        param($Item, $Output, $ErrorText, $TimedOut, $Log)
+        [PSCustomObject]@{ Input = $Item; Output = $Output; Error = $ErrorText; TimedOut = [bool]$TimedOut; Log = @($Log) }
+    }
+
+    $runSequential = {
+        Out-Debug "Parallel runner: running $($items.Count) item(s) sequentially."
+        foreach ($item in $items) {
+            try {
+                $output = & $ScriptBlock $item
+                & $newResult $item $output $null $false @()
+            }
+            catch {
+                & $newResult $item $null "$_" $false @()
+            }
+        }
+    }
+
+    $languageMode = "$($ExecutionContext.SessionState.LanguageMode)"
+    if ($ThrottleLimit -le 1 -or $items.Count -eq 1 -or $languageMode -ne 'FullLanguage') {
+        if ($languageMode -ne 'FullLanguage') {
+            Out-Debug "Parallel runner: language mode is $languageMode; runspaces are not allowed."
+        }
+        return @(& $runSequential)
+    }
+
+    # --- Build the pool --------------------------------------------------------------------
+    try {
+        $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+        foreach ($name in $FunctionName) {
+            $definition = (Get-Item -LiteralPath "Function:\$name" -ErrorAction Stop).Definition
+            $iss.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry($name, $definition)))
+        }
+        # Functions copied into a runspace read $script:X, which there resolves to the global scope.
+        $iss.Variables.Add((New-Object System.Management.Automation.Runspaces.SessionStateVariableEntry('BmcDebugEnabled', [bool]$script:BmcDebugEnabled, 'bmc DEBUG switch')))
+        $iss.Variables.Add((New-Object System.Management.Automation.Runspaces.SessionStateVariableEntry('BmcDebugClock', $script:BmcDebugClock, 'bmc DEBUG clock')))
+
+        # No PSHost is passed on purpose: host-less runspaces keep Write-Host off the console.
+        $pool = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspacePool($iss)
+        [void]$pool.SetMinRunspaces(1)
+        [void]$pool.SetMaxRunspaces([Math]::Min($ThrottleLimit, $items.Count))
+        $pool.Open()
+    }
+    catch {
+        Out-Debug "Parallel runner: could not create the runspace pool ($($_.Exception.Message)); falling back to sequential."
+        return @(& $runSequential)
+    }
+
+    Out-Debug "Parallel runner: $($items.Count) item(s), up to $([Math]::Min($ThrottleLimit, $items.Count)) at a time, deadline ${TimeoutSeconds}s."
+
+    $jobs = New-Object System.Collections.Generic.List[object]
+    $results = New-Object System.Collections.Generic.List[object]
+    try {
+        foreach ($item in $items) {
+            $ps = [System.Management.Automation.PowerShell]::Create()
+            $ps.RunspacePool = $pool
+            [void]$ps.AddScript($ScriptBlock.ToString()).AddArgument($item)
+            $jobs.Add([PSCustomObject]@{ Item = $item; PowerShell = $ps; Handle = $ps.BeginInvoke() })
+        }
+
+        # Collect in input order. Waiting on item N while N+1 already finished is harmless: its
+        # output and log simply wait in its own buffers.
+        $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+        foreach ($job in $jobs) {
+            $remaining = [int][Math]::Max(0, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+            $finished  = $job.Handle.AsyncWaitHandle.WaitOne($remaining)
+
+            $output = $null
+            $errorText = $null
+            if ($finished) {
+                try {
+                    $output = $job.PowerShell.EndInvoke($job.Handle)
+                    if ($job.PowerShell.Streams.Error.Count -gt 0) {
+                        $errorText = ($job.PowerShell.Streams.Error | ForEach-Object { "$_" }) -join '; '
+                    }
+                }
+                catch {
+                    $errorText = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }
+                }
+            }
+            else {
+                # Stopping the pipeline also ends a native command it is waiting on.
+                $job.PowerShell.Stop()
+                $errorText = "timed out after ${TimeoutSeconds}s"
+            }
+
+            $log = @($job.PowerShell.Streams.Information)
+            $results.Add((& $newResult $job.Item $output $errorText (-not $finished) $log))
+        }
+    }
+    finally {
+        foreach ($job in $jobs) { $job.PowerShell.Dispose() }
+        $pool.Close()
+        $pool.Dispose()
+    }
+
+    return $results.ToArray()
+}
+
+function Write-BmcCapturedLog {
+    <#
+    .SYNOPSIS
+        Replays Information records captured by Invoke-BmcParallel on the console, keeping the
+        original text and colors (Write-Host stores both in a HostInformationMessage).
+    #>
+    [System.Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '')]
+    param(
+        [AllowNull()]
+        [AllowEmptyCollection()]
+        [object[]] $Record
+    )
+
+    foreach ($entry in @($Record)) {
+        if ($null -eq $entry) { continue }
+
+        $data = $entry.MessageData
+        if ($data -is [System.Management.Automation.HostInformationMessage]) {
+            $splat = @{ Object = $data.Message }
+            if ($null -ne $data.ForegroundColor) { $splat['ForegroundColor'] = $data.ForegroundColor }
+            if ($null -ne $data.BackgroundColor) { $splat['BackgroundColor'] = $data.BackgroundColor }
+            if ($data.NoNewLine) { $splat['NoNewline'] = $true }
+            Write-Host @splat
+        }
+        else {
+            Write-Host "$data"
+        }
+    }
+}
+
 function Test-BmcToolAccess {
     <#
     .SYNOPSIS
@@ -1488,6 +1663,13 @@ function Test-BmcToolAccess {
         - Scoop: HTTP probe of probes.scoop through the same proxy Scoop is configured with
                 (Scoop has no connectivity command and `scoop update` would change state).
         Read-only: nothing is installed or modified.
+
+        The probes are independent, so they run in parallel (Invoke-BmcParallel): the check takes
+        about as long as the slowest probe instead of the sum, which matters most when the network
+        is down and every probe waits for its timeout. Each tool's log lines are printed as one
+        block, in the fixed order Git, npm, uv, Scoop.
+    .PARAMETER ThrottleLimit
+        Maximum number of probes running at once. 1 runs them sequentially in-process.
     #>
     param(
         [Parameter(Mandatory = $true)]
@@ -1497,7 +1679,9 @@ function Test-BmcToolAccess {
 
         [bool] $NexusEnabled = $false,
 
-        [int] $TimeoutSeconds = 15
+        [int] $TimeoutSeconds = 15,
+
+        [int] $ThrottleLimit = 4
     )
 
     $route = if ($ProxyUrl) { "via $ProxyUrl" } else { 'direct' }
@@ -1513,60 +1697,80 @@ function Test-BmcToolAccess {
 
     Out-Debug "Tool access targets: git='$gitTarget', npm='$npmTarget', uv(pypi)='$pypiTarget', scoop='$scoopTarget' (nexus=$NexusEnabled, route $route, timeout ${TimeoutSeconds}s)"
 
-    $newResult = {
-        param($Tool, $Target, $Success, $Detail, $ElapsedMs)
-        [PSCustomObject]@{ Tool = $Tool; Target = $Target; Success = [bool]$Success; Detail = $Detail; ElapsedMs = $ElapsedMs }
+    # One probe description per available tool, in the order the results are reported.
+    $probes = New-Object System.Collections.Generic.List[object]
+    if (Get-Command -Name 'git' -ErrorAction SilentlyContinue) {
+        $probes.Add([PSCustomObject]@{ Tool = 'Git'; Target = $gitTarget; Kind = 'Cli'; Command = 'git'; Arguments = @(
+            '-c', 'http.lowSpeedLimit=1', '-c', "http.lowSpeedTime=$TimeoutSeconds",
+            'ls-remote', '--exit-code', $gitTarget, 'HEAD') })
     }
+    if (Get-Command -Name 'npm' -ErrorAction SilentlyContinue) {
+        $probes.Add([PSCustomObject]@{ Tool = 'npm'; Target = $npmTarget; Kind = 'Cli'; Command = 'npm'; Arguments = @(
+            'ping', '--registry', $npmTarget, '--fetch-retries=0', "--fetch-timeout=$($TimeoutSeconds * 1000)") })
+    }
+    if (Get-Command -Name 'uv' -ErrorAction SilentlyContinue) {
+        $probes.Add([PSCustomObject]@{ Tool = 'uv'; Target = $pypiTarget; Kind = 'Http'; ProxyUrl = $ProxyUrl; TimeoutSeconds = $TimeoutSeconds })
+    }
+    if (Get-Command -Name 'scoop' -ErrorAction SilentlyContinue) {
+        $probes.Add([PSCustomObject]@{ Tool = 'Scoop'; Target = $scoopTarget; Kind = 'Http'; ProxyUrl = $ProxyUrl; TimeoutSeconds = $TimeoutSeconds })
+    }
+
+    # Runs in a separate runspace: it may only use its argument and the functions listed below.
+    $probeWorker = {
+        param($Probe)
+        $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+        if ($Probe.Kind -eq 'Cli') {
+            try {
+                $exitCode = Invoke-BmcCli -Tool $Probe.Command -Arguments $Probe.Arguments
+                $detail = "exit code $exitCode"
+            }
+            catch {
+                $exitCode = -1
+                $detail = "$_"
+            }
+            [PSCustomObject]@{ Success = ($exitCode -eq 0); Detail = $detail; ElapsedMs = $stopwatch.ElapsedMilliseconds }
+        }
+        else {
+            $probe = Test-BmcHttpAccess -Url $Probe.Target -ProxyUrl $Probe.ProxyUrl -TimeoutSeconds $Probe.TimeoutSeconds
+            [PSCustomObject]@{ Success = $probe.Success; Detail = "$($probe.Detail) [HTTP probe]"; ElapsedMs = $probe.ElapsedMs }
+        }
+    }
+
     $results = New-Object System.Collections.Generic.List[object]
 
     Out-Info "Checking tool access ($route)..."
 
-    # --- Git ---
-    if (Get-Command -Name 'git' -ErrorAction SilentlyContinue) {
-        $previousPrompt = $env:GIT_TERMINAL_PROMPT
-        $env:GIT_TERMINAL_PROMPT = '0'   # never block waiting for credentials
-        $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-        try {
-            $exitCode = Invoke-BmcCli -Tool 'git' -Arguments @(
-                '-c', 'http.lowSpeedLimit=1', '-c', "http.lowSpeedTime=$TimeoutSeconds",
-                'ls-remote', '--exit-code', $gitTarget, 'HEAD')
-            $detail = "exit code $exitCode"
-        }
-        catch {
-            $exitCode = -1
-            $detail = "$_"
-        }
-        finally {
-            $env:GIT_TERMINAL_PROMPT = $previousPrompt
-        }
-        $results.Add((& $newResult 'Git' $gitTarget ($exitCode -eq 0) $detail $stopwatch.ElapsedMilliseconds))
+    # GIT_TERMINAL_PROMPT is process-wide, so it is set once around the whole batch instead of
+    # inside the Git worker, where concurrent workers could observe a half-restored value.
+    $previousPrompt = $env:GIT_TERMINAL_PROMPT
+    $env:GIT_TERMINAL_PROMPT = '0'   # never block waiting for credentials
+    try {
+        # Deadline: per-probe timeout plus margin for process start-up and TCP connect, which
+        # git and npm do not bound with their own timeouts.
+        $runs = Invoke-BmcParallel -ScriptBlock $probeWorker -InputObject $probes.ToArray() `
+            -ThrottleLimit $ThrottleLimit -TimeoutSeconds (($TimeoutSeconds * 2) + 10) `
+            -FunctionName @('Invoke-BmcCli', 'Test-BmcHttpAccess', 'Test-BmcDebugMode', 'Out-Debug', 'Hide-BmcSecret',
+                'Out-Info', 'Out-Warn', 'Out-Err', 'Out-Succ')
+    }
+    finally {
+        $env:GIT_TERMINAL_PROMPT = $previousPrompt
     }
 
-    # --- npm ---
-    if (Get-Command -Name 'npm' -ErrorAction SilentlyContinue) {
-        $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-        try {
-            $exitCode = Invoke-BmcCli -Tool 'npm' -Arguments @(
-                'ping', '--registry', $npmTarget, '--fetch-retries=0', "--fetch-timeout=$($TimeoutSeconds * 1000)")
-            $detail = "exit code $exitCode"
+    foreach ($run in @($runs)) {
+        $probe = $run.Input
+        if (@($run.Log).Count -gt 0) {
+            Out-Debug "Tool access [$($probe.Tool)]: worker log ($(@($run.Log).Count) line(s)):"
+            Write-BmcCapturedLog -Record $run.Log
         }
-        catch {
-            $exitCode = -1
-            $detail = "$_"
+
+        $outcome = @($run.Output) | Select-Object -Last 1
+        if ($outcome) {
+            $results.Add([PSCustomObject]@{ Tool = $probe.Tool; Target = $probe.Target; Success = [bool]$outcome.Success; Detail = $outcome.Detail; ElapsedMs = $outcome.ElapsedMs })
         }
-        $results.Add((& $newResult 'npm' $npmTarget ($exitCode -eq 0) $detail $stopwatch.ElapsedMilliseconds))
-    }
-
-    # --- uv ---
-    if (Get-Command -Name 'uv' -ErrorAction SilentlyContinue) {
-        $probe = Test-BmcHttpAccess -Url $pypiTarget -ProxyUrl $ProxyUrl -TimeoutSeconds $TimeoutSeconds
-        $results.Add((& $newResult 'uv' $pypiTarget $probe.Success "$($probe.Detail) [HTTP probe]" $probe.ElapsedMs))
-    }
-
-    # --- Scoop ---
-    if (Get-Command -Name 'scoop' -ErrorAction SilentlyContinue) {
-        $probe = Test-BmcHttpAccess -Url $scoopTarget -ProxyUrl $ProxyUrl -TimeoutSeconds $TimeoutSeconds
-        $results.Add((& $newResult 'Scoop' $scoopTarget $probe.Success "$($probe.Detail) [HTTP probe]" $probe.ElapsedMs))
+        else {
+            $reason = if ($run.Error) { $run.Error } else { 'no result returned' }
+            $results.Add([PSCustomObject]@{ Tool = $probe.Tool; Target = $probe.Target; Success = $false; Detail = $reason; ElapsedMs = 0 })
+        }
     }
 
     foreach ($result in $results) {
