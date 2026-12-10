@@ -2,7 +2,7 @@
 
 <#PSScriptInfo
 
-.VERSION 3.3.0
+.VERSION 3.4.0
 .AUTHOR Yorga Babuscan
 .COMPANYNAME Yorga Babuscan
 .COPYRIGHT (c) Yorga Babuscan <yorgabr@gmail.com>. All rights reserved.
@@ -68,6 +68,10 @@
     When absent, the built-in template config (Get-BmcTemplateConfig) is used, and on the first
     orchestration run bmc attempts to auto-discover the corporate Nexus and materialise the file.
 
+.PARAMETER RemainingArguments
+    Receives GNU-style long flags that PowerShell does not bind to a named parameter. Currently
+    supports '--debug' (see NOTES); any other token is rejected with an error.
+
 .PARAMETER Version
     Prints the bmc version and exits without touching the system.
 
@@ -85,13 +89,37 @@
 
 .EXAMPLE
     bmc -JustCheck
+
+.EXAMPLE
+    bmc --debug
+
+    Runs the normal orchestration with DEBUG tracing: environment, parsed configuration, scenario
+    detection evidence, every external command with its exit code, and the exact configuration
+    (binary, arguments, effective values and where each came from) passed to Px Proxy.
+
+.EXAMPLE
+    bmc status --debug
+
+.NOTES
+    DEBUG tracing is enabled with '--debug' (or the PowerShell common switch -Debug; both are
+    equivalent). Lines are prefixed with [DEBUG], a wall-clock timestamp and the milliseconds
+    elapsed since the run started. Debug output goes to the console only; it never changes the
+    behavior of the run. Secrets are redacted before printing: credentials embedded in URLs
+    (scheme://user:pass@host) and values that follow password/token/secret/apikey/authorization.
+    Note that -Debug normally makes PowerShell prompt on every debug message of every cmdlet; bmc
+    switches that prompting off and only uses the flag to enable its own tracing.
 #>
 
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     # Optional positional subcommand (e.g. `bmc status`).
+    # Validated after parsing (Resolve-BmcCommandLine) so that GNU-style flags such as --debug can
+    # appear before or after it.
     [Parameter(Position = 0)]
-    [ValidateSet('status')]
+    [ArgumentCompleter({
+        param($commandName, $parameterName, $wordToComplete)
+        'status' | Where-Object { $_ -like "$wordToComplete*" }
+    })]
     [string] $Command,
 
     # Read-only diagnostic mode. Alias -Check mirrors the common POSIX intent of a dry inspection.
@@ -128,11 +156,15 @@ param(
 
     # -h and -? are the near-universal short forms for a help query.
     [Alias('h', '?')]
-    [switch] $Help
+    [switch] $Help,
+
+    # GNU-style long flags (--debug). PowerShell passes '--x' tokens through as plain arguments.
+    [Parameter(ValueFromRemainingArguments = $true)]
+    [string[]] $RemainingArguments
 )
 
 # Global Constants & Paths
-$SCRIPT_VERSION = '3.3.0'
+$SCRIPT_VERSION = '3.4.0'
 $BmcAppDataPath = Join-Path -Path $env:LOCALAPPDATA -ChildPath 'bmc'
 $StateFilePath   = Join-Path -Path $BmcAppDataPath -ChildPath 'state.json'
 $ConfigFilePath  = Join-Path -Path $BmcAppDataPath -ChildPath 'bmc.config.json'
@@ -161,6 +193,215 @@ function Out-Succ {
     [System.Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '')]
     param([string] $Message)
     Write-Host "[SUCCESS] $Message" -ForegroundColor Green
+}
+
+# --- DEBUG tracing (enabled with --debug / -Debug) ---------------------------
+# State lives in script scope and is changed only through Set-BmcDebugMode, so tests and the
+# entrypoint share one switch. Every Out-Debug call is a no-op while the switch is off, so the
+# tracing never alters behavior or cost of a normal run.
+$script:BmcDebugEnabled = $false
+$script:BmcDebugClock   = [System.Diagnostics.Stopwatch]::StartNew()
+
+function Set-BmcDebugMode {
+    <#
+    .SYNOPSIS
+        Turns bmc DEBUG tracing on or off and restarts the elapsed-time clock when turning it on.
+    #>
+    [System.Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '')]
+    param([bool] $Enabled)
+
+    $script:BmcDebugEnabled = $Enabled
+    if ($Enabled) {
+        $script:BmcDebugClock = [System.Diagnostics.Stopwatch]::StartNew()
+    }
+}
+
+function Test-BmcDebugMode {
+    <#
+    .SYNOPSIS
+        Returns $true when DEBUG tracing is on. Use it to guard work that only exists to be traced.
+    #>
+    return [bool]$script:BmcDebugEnabled
+}
+
+function Hide-BmcSecret {
+    <#
+    .SYNOPSIS
+        Redacts credentials from a text before it is traced.
+    .DESCRIPTION
+        - scheme://user:pass@host  becomes  scheme://***:***@host
+        - scheme://token@host      becomes  scheme://***@host
+        - password=..., token: ..., secret=..., apikey=..., authorization=... keep the key and
+          mask the value that follows it.
+        It is a safety net for diagnostics, not a guarantee: do not feed it free-form secrets.
+    #>
+    param(
+        [AllowNull()]
+        [AllowEmptyString()]
+        [string] $Text
+    )
+
+    if ([string]::IsNullOrEmpty($Text)) {
+        return $Text
+    }
+
+    $result = [regex]::Replace($Text, '(?i)(\b[a-z][a-z0-9+.\-]*://)([^/\s:@]+):([^/\s@]*)@', '${1}***:***@')
+    $result = [regex]::Replace($result, '(?i)(\b[a-z][a-z0-9+.\-]*://)([^/\s:@]+)@', '${1}***@')
+    # Authorization headers carry a scheme word before the secret (Bearer/Basic/Negotiate/NTLM).
+    $result = [regex]::Replace($result, '(?i)(authorization\s*[=:]\s*)(?:(?:bearer|basic|negotiate|ntlm)\s+)?\S+', '${1}***')
+    # The name part may carry a prefix or suffix (PX_PASSWORD=..., db-token: ...), so it is captured whole.
+    $result = [regex]::Replace($result, '(?i)([A-Za-z0-9_.\-]*(?:password|passwd|pwd|token|secret|api[_-]?key|authorization)[A-Za-z0-9_.\-]*)(\s*[=:]\s*)(\S+)', '${1}${2}***')
+    return $result
+}
+
+function Out-Debug {
+    <#
+    .SYNOPSIS
+        Writes one DEBUG trace line: [DEBUG] HH:mm:ss.fff (+elapsed ms) message. Secrets are redacted.
+    #>
+    [System.Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '')]
+    param([string] $Message)
+
+    if (-not $script:BmcDebugEnabled) {
+        return
+    }
+
+    $stamp   = (Get-Date).ToString('HH:mm:ss.fff')
+    $elapsed = $script:BmcDebugClock.ElapsedMilliseconds
+    Write-Host ("[DEBUG] {0} (+{1}ms) {2}" -f $stamp, $elapsed, (Hide-BmcSecret -Text $Message)) -ForegroundColor DarkGray
+}
+
+function Get-BmcFlatProperty {
+    <#
+    .SYNOPSIS
+        Flattens an object tree into 'a.b.c = value' lines (lists become [x, y]), for config dumps.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]
+        $InputObject,
+
+        [string] $Prefix = ''
+    )
+
+    foreach ($property in $InputObject.PSObject.Properties) {
+        $name  = if ($Prefix) { "$Prefix.$($property.Name)" } else { $property.Name }
+        $value = $property.Value
+
+        if ($null -ne $value -and $value -is [System.Management.Automation.PSCustomObject]) {
+            Get-BmcFlatProperty -InputObject $value -Prefix $name
+        }
+        elseif ($null -ne $value -and $value -is [System.Collections.IEnumerable] -and $value -isnot [string]) {
+            '{0} = [{1}]' -f $name, ((@($value) | ForEach-Object { "$_" }) -join ', ')
+        }
+        else {
+            '{0} = {1}' -f $name, $value
+        }
+    }
+}
+
+function Write-BmcConfigDebug {
+    <#
+    .SYNOPSIS
+        Traces every effective configuration key (one line per key) with the source it came from.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]
+        $Config,
+
+        [string] $Source = 'unknown'
+    )
+
+    if (-not (Test-BmcDebugMode)) { return }
+
+    Out-Debug "Effective configuration (source: $Source):"
+    foreach ($line in @(Get-BmcFlatProperty -InputObject $Config)) {
+        Out-Debug "  $line"
+    }
+}
+
+function Resolve-BmcCommandLine {
+    <#
+    .SYNOPSIS
+        Splits the raw positional tokens into the subcommand and GNU-style flags.
+    .DESCRIPTION
+        PowerShell binds '-Name' tokens to parameters but hands '--name' tokens over as plain
+        arguments, so they are interpreted here. Supported: the 'status' subcommand and the
+        '--debug' flag. Returns Debug, Command and Unknown (everything not understood).
+    #>
+    param(
+        [AllowNull()]
+        [string[]] $Token
+    )
+
+    $debugFlag = $false
+    $command   = $null
+    $unknown   = New-Object System.Collections.Generic.List[string]
+
+    foreach ($item in @($Token)) {
+        if ([string]::IsNullOrWhiteSpace($item)) { continue }
+
+        if ($item -ieq '--debug') {
+            $debugFlag = $true
+        }
+        elseif ($item -ieq 'status' -and -not $command) {
+            $command = 'status'
+        }
+        else {
+            $unknown.Add($item)
+        }
+    }
+
+    return [PSCustomObject]@{
+        Debug   = $debugFlag
+        Command = $command
+        Unknown = $unknown.ToArray()
+    }
+}
+
+function Write-BmcStartupDebug {
+    <#
+    .SYNOPSIS
+        Traces the execution environment once at startup (versions, host, user, parameters).
+    #>
+    param(
+        [System.Collections.IDictionary] $BoundParameter
+    )
+
+    if (-not (Test-BmcDebugMode)) { return }
+
+    Out-Debug "bmc version: $SCRIPT_VERSION"
+    Out-Debug "Script path: $PSCommandPath"
+    $clr = if ($PSVersionTable.CLRVersion) { ", CLR $($PSVersionTable.CLRVersion)" } else { '' }
+    Out-Debug "PowerShell: $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition))$clr"
+    Out-Debug "OS: $([Environment]::OSVersion.VersionString), 64-bit process: $([Environment]::Is64BitProcess)"
+    Out-Debug "User: $env:USERDOMAIN\$env:USERNAME on $env:COMPUTERNAME; current directory: $((Get-Location).Path)"
+    Out-Debug "Host: $($Host.Name) $($Host.Version); user interactive: $([Environment]::UserInteractive)"
+    try {
+        Out-Debug "Execution policy (effective): $(Get-ExecutionPolicy)"
+    }
+    catch {
+        Out-Debug "Execution policy: unavailable ($($_.Exception.Message))"
+    }
+    Out-Debug "Data folder: $BmcAppDataPath"
+    Out-Debug "Default config path: $ConfigFilePath"
+    Out-Debug "State file path: $StateFilePath"
+
+    if ($BoundParameter -and $BoundParameter.Count -gt 0) {
+        $pairs = foreach ($key in $BoundParameter.Keys) {
+            $value = $BoundParameter[$key]
+            if ($value -is [System.Management.Automation.SwitchParameter]) { $value = $value.IsPresent }
+            "$key=$value"
+        }
+        Out-Debug "Bound parameters: $($pairs -join '; ')"
+    }
+    else {
+        Out-Debug "Bound parameters: (none)"
+    }
+
+    foreach ($name in 'HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'ALL_PROXY', 'NO_PROXY', 'UV_INDEX_URL', 'PIP_INDEX_URL') {
+        $value = [Environment]::GetEnvironmentVariable($name, 'Process')
+        if ($value) { Out-Debug "Process env at start: $name=$value" }
+    }
 }
 
 # Configuration Template Provider
@@ -219,18 +460,28 @@ function Get-BmcConfig {
         [string] $Path = $ConfigFilePath
     )
 
+    Out-Debug "Config: requested path '$Path'"
+
     if ($Path -and (Test-Path -LiteralPath $Path)) {
         try {
             $raw = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop
-            return ($raw | ConvertFrom-Json)
+            $loaded = ($raw | ConvertFrom-Json)
+            Write-BmcConfigDebug -Config $loaded -Source "file $Path ($($raw.Length) chars)"
+            return $loaded
         }
         catch {
             Out-Warn "Failed to parse config file ($Path): $_. Falling back to built-in template."
+            Out-Debug "Config parse failure: $($_.Exception.GetType().FullName): $($_.Exception.Message)"
         }
+    }
+    else {
+        Out-Debug "Config: file not found; using the built-in template."
     }
 
     # Normalize the ordered hashtable template into a PSCustomObject for uniform property access.
-    return (Get-BmcTemplateConfig | ConvertTo-Json -Depth 6 | ConvertFrom-Json)
+    $template = (Get-BmcTemplateConfig | ConvertTo-Json -Depth 6 | ConvertFrom-Json)
+    Write-BmcConfigDebug -Config $template -Source 'built-in template'
+    return $template
 }
 
 # --- Nexus Auto-Discovery (first-run) ---------------------------------------
@@ -258,10 +509,14 @@ function Get-BmcToolConfigValue {
     $previous = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
+        Out-Debug "Tool config read: $Tool $($Arguments -join ' ')"
         $output = & $Tool @Arguments 2>$null
-        return @($output | Where-Object { $_ })
+        $lines = @($output | Where-Object { $_ })
+        Out-Debug "Tool config read: $Tool returned $($lines.Count) line(s): $($lines -join ' | ')"
+        return $lines
     }
     catch {
+        Out-Debug "Tool config read: $Tool failed: $($_.Exception.Message)"
         return @()
     }
     finally {
@@ -319,6 +574,7 @@ function Invoke-BmcNexusApi {
         [int] $TimeoutSeconds = 5
     )
 
+    Out-Debug "Nexus API: GET $Uri (direct, timeout ${TimeoutSeconds}s, default credentials)"
     try {
         # Match Test-BmcHttpAccess: force TLS 1.2 on the .NET Framework stack behind PS 5.1.
         [System.Net.ServicePointManager]::SecurityProtocol =
@@ -332,6 +588,8 @@ function Invoke-BmcNexusApi {
         $request.UseDefaultCredentials = $true
 
         $response = $request.GetResponse()
+        # Read the status before Close(): a disposed HttpWebResponse throws on StatusCode.
+        $statusCode = [int]$response.StatusCode
         try {
             $stream = $response.GetResponseStream()
             $reader = New-Object System.IO.StreamReader($stream)
@@ -342,10 +600,12 @@ function Invoke-BmcNexusApi {
             $response.Close()
         }
 
+        Out-Debug "Nexus API: $Uri answered HTTP $statusCode, $($body.Length) char(s)"
         if ([string]::IsNullOrWhiteSpace($body)) { return $true }  # 200 with empty body (status probe)
         return ($body | ConvertFrom-Json)
     }
     catch {
+        Out-Debug "Nexus API: $Uri failed: $($_.Exception.GetType().Name): $($_.Exception.Message)"
         return $null
     }
 }
@@ -368,6 +628,7 @@ function Resolve-BmcNexusRepository {
     )
 
     $base = $BaseUrl.TrimEnd('/')
+    Out-Debug "Nexus introspection: base URL '$base'"
 
     # 1. Health probe: a non-$null return means the status endpoint answered 200.
     $status = Invoke-BmcNexusApi -Uri "$base/service/rest/v1/status" -TimeoutSeconds $TimeoutSeconds
@@ -399,6 +660,8 @@ function Resolve-BmcNexusRepository {
     $pypiRepo = & $pick 'pypi'
     $npmRepo  = & $pick 'npm'
 
+    Out-Debug "Nexus introspection: $(@($repos).Count) repositories listed; picked pypi='$pypiRepo', npm='$npmRepo'"
+
     if (-not $pypiRepo -and -not $npmRepo) {
         return $null
     }
@@ -426,12 +689,15 @@ function Get-BmcInheritedNexus {
     if (Get-Command -Name 'npm' -ErrorAction SilentlyContinue) {
         $value = (Get-BmcToolConfigValue -Tool 'npm' -Arguments @('config', 'get', 'registry') | Select-Object -First 1)
         if ($value) { $value = $value.Trim() }
-        if (Test-BmcIsNexusUrl -Url $value) { $npm = $value }
+        $isNexus = Test-BmcIsNexusUrl -Url $value
+        Out-Debug "Nexus inheritance: npm registry '$value' -> Nexus signature: $isNexus"
+        if ($isNexus) { $npm = $value }
     }
 
     # --- uv / pip index (environment variables take precedence) ---
     foreach ($var in @('UV_INDEX_URL', 'PIP_INDEX_URL')) {
         $candidate = [Environment]::GetEnvironmentVariable($var, 'Process')
+        Out-Debug "Nexus inheritance: env $var = '$candidate'"
         if (Test-BmcIsNexusUrl -Url $candidate) { $pypi = $candidate.Trim(); break }
     }
 
@@ -602,13 +868,19 @@ function Get-BmcScenario {
     $vpnPattern    = $Config.detection.vpnAdapterPattern
     $officePattern = $Config.detection.officeDnsSuffixPattern
 
+    Out-Debug "Scenario detection: vpnAdapterPattern='$vpnPattern', officeDnsSuffixPattern='$officePattern', pacProbe=$($Config.detection.pacProbe), PAC URL='$PacUrl'"
+
     # 1. VPN detection: inspect active adapter interface descriptions.
     if ($vpnPattern) {
         try {
-            $adapters = Get-NetAdapter -ErrorAction SilentlyContinue |
-                Where-Object { $_.Status -eq 'Up' }
+            $adapters = @(Get-NetAdapter -ErrorAction SilentlyContinue |
+                Where-Object { $_.Status -eq 'Up' })
+            Out-Debug "Scenario detection [1/3 VPN]: $($adapters.Count) active adapter(s)"
             foreach ($adapter in $adapters) {
-                if ($adapter.InterfaceDescription -match $vpnPattern -or $adapter.Name -match $vpnPattern) {
+                $matched = ($adapter.InterfaceDescription -match $vpnPattern -or $adapter.Name -match $vpnPattern)
+                Out-Debug "  adapter '$($adapter.Name)' / '$($adapter.InterfaceDescription)' -> matches VPN pattern: $matched"
+                if ($matched) {
+                    Out-Debug "Scenario decision: Vpn (adapter '$($adapter.Name)' matched '$vpnPattern')"
                     return 'Vpn'
                 }
             }
@@ -629,10 +901,14 @@ function Get-BmcScenario {
             Out-Warn "detection.officeDnsSuffixPattern still holds the template placeholder ($officePattern); it cannot match your real network. Set the real DNS suffix in your bmc config."
         }
         try {
-            $suffixes = (Get-DnsClient -ErrorAction SilentlyContinue).ConnectionSpecificSuffix |
-                Where-Object { $_ }
+            $suffixes = @((Get-DnsClient -ErrorAction SilentlyContinue).ConnectionSpecificSuffix |
+                Where-Object { $_ })
+            Out-Debug "Scenario detection [2/3 Office DNS]: suffix(es) seen: $($suffixes -join ', ')"
             foreach ($suffix in $suffixes) {
-                if ($suffix -match $officePattern) {
+                $matched = ($suffix -match $officePattern)
+                Out-Debug "  DNS suffix '$suffix' -> matches office pattern: $matched"
+                if ($matched) {
+                    Out-Debug "Scenario decision: Office (DNS suffix '$suffix' matched '$officePattern')"
                     return 'Office'
                 }
             }
@@ -644,12 +920,19 @@ function Get-BmcScenario {
 
     # 3. Office detection by PAC reachability (works even when no DNS suffix pattern is configured).
     if ($PacUrl -and ($Config.detection.pacProbe -ne $false)) {
-        if (Test-BmcPacEndpoint -PacUrl $PacUrl -TimeoutSeconds 3) {
+        $pacReachable = Test-BmcPacEndpoint -PacUrl $PacUrl -TimeoutSeconds 3
+        Out-Debug "Scenario detection [3/3 PAC probe]: $PacUrl reachable without proxy: $pacReachable"
+        if ($pacReachable) {
             Out-Info "Corporate PAC endpoint is reachable without proxy: assuming the corporate network."
+            Out-Debug "Scenario decision: Office (PAC endpoint reachable without proxy)"
             return 'Office'
         }
     }
+    else {
+        Out-Debug "Scenario detection [3/3 PAC probe]: skipped (PAC URL empty or detection.pacProbe = false)"
+    }
 
+    Out-Debug "Scenario decision: Home (no VPN adapter, no DNS suffix match, no PAC evidence)"
     return 'Home'
 }
 
@@ -683,10 +966,26 @@ function Invoke-BmcCli {
     $previousPreference = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
+        $debugOn = Test-BmcDebugMode
+        if ($debugOn) {
+            $resolved = Get-Command -Name $Tool -ErrorAction SilentlyContinue | Select-Object -First 1
+            $location = if ($resolved -and $resolved.Source) { $resolved.Source } else { '(not resolved)' }
+            Out-Debug "CLI exec: $Tool $($Arguments -join ' ')   [resolved: $location]"
+            $clock = [System.Diagnostics.Stopwatch]::StartNew()
+        }
+
         # *>&1 folds success, error, warning, verbose, debug and information streams into one
-        # pipeline so none of them reach the host; the result is swallowed by $null.
-        $null = & $Tool @Arguments *>&1
-        return $LASTEXITCODE
+        # pipeline so none of them reach the host. The lines are kept only to be traced.
+        $output = & $Tool @Arguments *>&1
+        $exitCode = $LASTEXITCODE
+
+        if ($debugOn) {
+            foreach ($line in @($output)) {
+                if ($null -ne $line -and "$line".Trim()) { Out-Debug "CLI out: $line" }
+            }
+            Out-Debug "CLI exit code: $exitCode ($($clock.ElapsedMilliseconds) ms) for '$Tool $($Arguments -join ' ')'"
+        }
+        return $exitCode
     }
     finally {
         $ErrorActionPreference = $previousPreference
@@ -716,20 +1015,25 @@ function Set-BmcNexusConfig {
 
     $pypiIndex = $Config.nexus.pypiIndexUrl
     $npmReg    = $Config.nexus.npmRegistryUrl
+    Out-Debug "Nexus config: enabled=$Enabled, pypiIndexUrl='$pypiIndex', npmRegistryUrl='$npmReg'"
 
     # --- uv / pip (via UV_INDEX_URL / PIP_INDEX_URL process variables) ---
     if ($Enabled -and $pypiIndex) {
         [Environment]::SetEnvironmentVariable('UV_INDEX_URL', $pypiIndex, 'Process')
         [Environment]::SetEnvironmentVariable('PIP_INDEX_URL', $pypiIndex, 'Process')
+        Out-Debug "Process env set: UV_INDEX_URL=$pypiIndex ; PIP_INDEX_URL=$pypiIndex"
         Out-Info "Nexus PyPI index set to: $pypiIndex"
     } else {
         [Environment]::SetEnvironmentVariable('UV_INDEX_URL', $null, 'Process')
         [Environment]::SetEnvironmentVariable('PIP_INDEX_URL', $null, 'Process')
+        Out-Debug "Process env cleared: UV_INDEX_URL, PIP_INDEX_URL"
         Out-Info "Nexus PyPI index cleared (using defaults)."
     }
 
     # --- npm registry ---
-    if (Get-Command -Name 'npm' -ErrorAction SilentlyContinue) {
+    $npmAvailable = [bool](Get-Command -Name 'npm' -ErrorAction SilentlyContinue)
+    Out-Debug "Nexus config: npm available: $npmAvailable"
+    if ($npmAvailable) {
         try {
             if ($Enabled -and $npmReg) {
                 $exitCode = Invoke-BmcCli -Tool 'npm' -Arguments @('config', 'set', 'registry', $npmReg)
@@ -774,6 +1078,14 @@ function Set-BmcToolProxy {
     $proxyAction = if ($isDirect) { 'Clear proxy settings (Direct Access)' } else { "Set proxy to $ProxyUrl" }
     if (-not $PSCmdlet.ShouldProcess('Scoop, Git and npm proxy settings', $proxyAction)) {
         return
+    }
+
+    Out-Debug "Tool proxy: target='$ProxyUrl' (direct=$isDirect), useCurrentUserCredentials=$UseCurrentUserCredentials"
+    if (Test-BmcDebugMode) {
+        $present = foreach ($toolName in 'scoop', 'git', 'npm', 'uv') {
+            '{0}={1}' -f $toolName, [bool](Get-Command -Name $toolName -ErrorAction SilentlyContinue)
+        }
+        Out-Debug "Tool proxy: tools present -> $($present -join ', ')"
     }
 
     # --- Scoop ---
@@ -871,12 +1183,18 @@ function Get-BmcPacUrlFromRegistry {
         if (Test-Path -Path $RegSettingsKey) {
             $regProps = Get-ItemProperty -Path $RegSettingsKey -ErrorAction Stop
             if ($regProps.AutoConfigURL) {
+                Out-Debug "PAC registry: $RegSettingsKey\AutoConfigURL = '$($regProps.AutoConfigURL.Trim())'"
                 return $regProps.AutoConfigURL.Trim()
             }
+            Out-Debug "PAC registry: $RegSettingsKey exists but AutoConfigURL is empty or missing."
+        }
+        else {
+            Out-Debug "PAC registry: key $RegSettingsKey not found."
         }
     }
     catch {
         Out-Warn "Failed to read Windows Registry ($RegSettingsKey): $_"
+        Out-Debug "PAC registry failure: $($_.Exception.GetType().FullName): $($_.Exception.Message)"
     }
     return $null
 }
@@ -889,11 +1207,15 @@ function Get-BmcPxBinaryPath {
     #>
     $pxCommand = Get-Command -Name 'px.exe' -ErrorAction SilentlyContinue
     if ($pxCommand) {
+        Out-Debug "Px binary: found in PATH at '$($pxCommand.Source)'"
         return $pxCommand.Source
     }
+    Out-Debug "Px binary: px.exe is not in PATH."
 
     $scoopPx = Join-Path -Path $env:USERPROFILE -ChildPath 'scoop\apps\px\current\px.exe'
-    if (Test-Path -LiteralPath $scoopPx) {
+    $scoopPxExists = Test-Path -LiteralPath $scoopPx
+    Out-Debug "Px binary: Scoop default location '$scoopPx' exists: $scoopPxExists"
+    if ($scoopPxExists) {
         return $scoopPx
     }
 
@@ -918,7 +1240,9 @@ function Install-BmcPxProxy {
         throw "Scoop was not found in PATH. Install Scoop first to enable automated Px Proxy provisioning."
     }
 
+    Out-Debug "Px install: running 'scoop install px' (scoop at '$($scoopCmd.Source)')"
     $process = Start-Process -FilePath 'scoop' -ArgumentList 'install', 'px' -Wait -NoNewWindow -PassThru
+    Out-Debug "Px install: scoop exited with code $($process.ExitCode)"
     if ($process.ExitCode -ne 0) {
         throw "Failed to install Px Proxy via Scoop (Exit Code: $($process.ExitCode))."
     }
@@ -951,7 +1275,7 @@ function Get-BmcPxArgument {
         [int] $SockTimeoutSeconds = 600
     )
 
-    return @(
+    $arguments = @(
         "--pac=$PacUrl",
         "--listen=127.0.0.1",
         "--port=$LocalPort",
@@ -959,6 +1283,142 @@ function Get-BmcPxArgument {
         "--idle=$IdleSeconds",
         "--socktimeout=$SockTimeoutSeconds"
     )
+    Out-Debug "Px arguments built: $($arguments -join ' ')"
+    return $arguments
+}
+
+function Resolve-BmcPxSetting {
+    <#
+    .SYNOPSIS
+        Resolves one Px runtime setting by precedence and reports where the value came from.
+    .DESCRIPTION
+        Precedence: explicit command-line value, then proxy.<ConfigKey> in the configuration, then
+        the built-in default. Returns Value and Source; Source feeds the DEBUG trace so the log
+        shows why Px received each number.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]
+        [string] $ConfigKey,
+
+        [Parameter(Mandatory = $true)]
+        $Config,
+
+        [Parameter(Mandatory = $true)]
+        [int] $Default,
+
+        [bool] $IsExplicit = $false,
+
+        [int] $ExplicitValue = 0
+    )
+
+    if ($IsExplicit) {
+        return [PSCustomObject]@{ Value = $ExplicitValue; Source = 'command line' }
+    }
+    if ($Config.proxy -and ($null -ne $Config.proxy.$ConfigKey)) {
+        return [PSCustomObject]@{ Value = [int]$Config.proxy.$ConfigKey; Source = "config (proxy.$ConfigKey)" }
+    }
+    return [PSCustomObject]@{ Value = $Default; Source = 'built-in default' }
+}
+
+function Write-BmcPxLaunchDebug {
+    <#
+    .SYNOPSIS
+        Traces exactly what is about to be handed to Px Proxy: binary, full command line, every
+        effective setting with its origin, and the state of the listening port beforehand.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]
+        [string] $Binary,
+
+        [Parameter(Mandatory = $true)]
+        [string[]] $ArgumentList,
+
+        [Parameter(Mandatory = $true)]
+        [int] $LocalPort,
+
+        [string] $PacUrl,
+
+        [System.Collections.IDictionary] $Setting
+    )
+
+    if (-not (Test-BmcDebugMode)) { return }
+
+    $binaryExists = Test-Path -LiteralPath $Binary
+    Out-Debug "Px launch: binary '$Binary' (exists: $binaryExists)"
+    if ($binaryExists) {
+        try {
+            $info = (Get-Item -LiteralPath $Binary -ErrorAction Stop).VersionInfo
+            Out-Debug "Px launch: file version '$($info.FileVersion)', product version '$($info.ProductVersion)'"
+        }
+        catch {
+            Out-Debug "Px launch: version info unavailable ($($_.Exception.Message))"
+        }
+    }
+
+    Out-Debug "Px launch: command line: `"$Binary`" $($ArgumentList -join ' ')"
+    Out-Debug "Px launch: Start-Process -WindowStyle Hidden, working directory '$((Get-Location).Path)', $($ArgumentList.Count) argument(s):"
+    foreach ($argument in $ArgumentList) {
+        Out-Debug "  arg: $argument"
+    }
+
+    $pacText = if ($PacUrl) { "'$PacUrl'" } else { "(none: Px receives an empty --pac)" }
+    Out-Debug "Px launch: PAC URL = $pacText"
+    Out-Debug "Px launch: Px will listen on 127.0.0.1:$LocalPort (loopback only)"
+
+    if ($Setting) {
+        foreach ($key in $Setting.Keys) {
+            Out-Debug "Px launch: $key = $($Setting[$key].Value)  [from $($Setting[$key].Source)]"
+        }
+    }
+
+    try {
+        $listeners = @(Get-NetTCPConnection -LocalPort $LocalPort -State Listen -ErrorAction SilentlyContinue | Where-Object { $_ })
+        if ($listeners.Count -gt 0) {
+            Out-Debug "Px launch: port $LocalPort is ALREADY listening (owning PID(s): $(($listeners | ForEach-Object { $_.OwningProcess }) -join ', '))"
+        }
+        else {
+            Out-Debug "Px launch: port $LocalPort is free before launch."
+        }
+    }
+    catch {
+        Out-Debug "Px launch: could not inspect port $LocalPort ($($_.Exception.Message))"
+    }
+
+    $pxEnv = @(Get-ChildItem -Path Env: -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'PX_*' })
+    if ($pxEnv.Count -gt 0) {
+        foreach ($entry in $pxEnv) { Out-Debug "Px launch: environment $($entry.Name)=$($entry.Value) (inherited by Px)" }
+    }
+    else {
+        Out-Debug "Px launch: no PX_* environment variables set."
+    }
+}
+
+function Write-BmcPxStateDebug {
+    <#
+    .SYNOPSIS
+        Traces the Px process state (PIDs, start time, port ownership) at a named moment.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]
+        [string] $Label,
+
+        [Parameter(Mandatory = $true)]
+        [int] $LocalPort,
+
+        $Process
+    )
+
+    if (-not (Test-BmcDebugMode)) { return }
+
+    if (-not $Process) {
+        Out-Debug "Px state ($Label): no Px process detected on port $LocalPort."
+        return
+    }
+
+    foreach ($item in @($Process)) {
+        $started = try { $item.StartTime.ToString('HH:mm:ss') } catch { 'unknown' }
+        Out-Debug "Px state ($Label): PID $($item.Id), started $started"
+    }
 }
 
 # Health Checks
@@ -993,6 +1453,8 @@ function Test-BmcHttpAccess {
         $request = [System.Net.WebRequest]::Create($Url)
         $request.Timeout = $TimeoutSeconds * 1000
         $request.Method = 'HEAD'
+        $route = if ($ProxyUrl) { "via proxy $ProxyUrl" } else { 'direct (no proxy)' }
+        Out-Debug "HTTP probe: HEAD $Url $route, timeout ${TimeoutSeconds}s"
         if ($ProxyUrl) {
             $webProxy = New-Object System.Net.WebProxy($ProxyUrl, $false)
             $webProxy.UseDefaultCredentials = $true
@@ -1026,6 +1488,7 @@ function Test-BmcHttpAccess {
     }
 
     $stopwatch.Stop()
+    Out-Debug "HTTP probe: $Url -> success=$success, $detail ($($stopwatch.ElapsedMilliseconds) ms)"
     return [PSCustomObject]@{
         Success   = $success
         Detail    = $detail
@@ -1079,6 +1542,8 @@ function Test-BmcToolAccess {
     }
     $gitTarget   = if ($Config.probes.git)   { $Config.probes.git }   else { 'https://github.com/octocat/Hello-World.git' }
     $scoopTarget = if ($Config.probes.scoop) { $Config.probes.scoop } else { 'https://github.com' }
+
+    Out-Debug "Tool access targets: git='$gitTarget', npm='$npmTarget', uv(pypi)='$pypiTarget', scoop='$scoopTarget' (nexus=$NexusEnabled, route $route, timeout ${TimeoutSeconds}s)"
 
     $newResult = {
         param($Tool, $Target, $Success, $Detail, $ElapsedMs)
@@ -1179,15 +1644,22 @@ function Get-BmcRunningPxProcess {
 
     $processes = Get-Process -Name 'px' -ErrorAction SilentlyContinue
     if (-not $processes) {
+        Out-Debug "Px process lookup: no process named 'px' is running."
         return $null
     }
+    Out-Debug "Px process lookup: 'px' PID(s) running: $(($processes | ForEach-Object { $_.Id }) -join ', ')"
 
     $activeConnection = Get-NetTCPConnection -LocalPort $TargetPort -State Listen -ErrorAction SilentlyContinue
     if ($activeConnection) {
         $listeningProcess = $processes | Where-Object { $_.Id -in $activeConnection.OwningProcess }
         if ($listeningProcess) {
+            Out-Debug "Px process lookup: PID(s) $(($listeningProcess | ForEach-Object { $_.Id }) -join ', ') own the listener on port $TargetPort."
             return $listeningProcess
         }
+        Out-Debug "Px process lookup: port $TargetPort is listening but not owned by a 'px' process (owner PID(s): $($activeConnection.OwningProcess -join ', '))."
+    }
+    else {
+        Out-Debug "Px process lookup: nothing is listening on port $TargetPort yet."
     }
 
     return $processes
@@ -1218,6 +1690,7 @@ function Save-BmcState {
     }
 
     $json = $stateData | ConvertTo-Json -Depth 4
+    Out-Debug "State: writing mode '$Mode' with $(@($SavedEnvironment.Keys).Count) saved variable(s) to '$StatePath'"
     $resolvedPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($StatePath)
     $encoding = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($resolvedPath, $json, $encoding)
@@ -1258,6 +1731,7 @@ function Enable-BmcDirectAccess {
         if ($currentVal) {
             $savedVars[$var] = $currentVal
             [Environment]::SetEnvironmentVariable($var, $null, 'Process')
+            Out-Debug "Direct Access: removed process env $var (was '$currentVal')"
         }
     }
 
@@ -1282,6 +1756,7 @@ function Restore-BmcProxyEnvironment {
     [Environment]::SetEnvironmentVariable('HTTPS_PROXY', $localProxyUrl, 'Process')
     [Environment]::SetEnvironmentVariable('http_proxy', $localProxyUrl, 'Process')
     [Environment]::SetEnvironmentVariable('https_proxy', $localProxyUrl, 'Process')
+    Out-Debug "Proxy env: HTTP_PROXY, HTTPS_PROXY, http_proxy, https_proxy set to '$localProxyUrl' (process scope)"
 
     Save-BmcState -Mode 'Proxy' -SavedEnvironment @{
         HTTP_PROXY  = $localProxyUrl
@@ -1425,6 +1900,7 @@ function Start-BmcOrchestration {
     }
 
     Out-Info "--- BusterMyConnection v$SCRIPT_VERSION ---"
+    Out-Debug "Orchestration: port=$LocalPort, forceMode='$ForceMode', configPath='$ConfigPath', skipToolCheck=$($SkipToolCheck.IsPresent)"
 
     # 0. Read the PAC URL first; it is the signal that we are in a corporate environment.
     $pacUrl = Get-BmcPacUrlFromRegistry
@@ -1433,6 +1909,7 @@ function Start-BmcOrchestration {
     #     present (corporate indicator). Home-without-PAC skips discovery because the whitelisted
     #     corporate Nexus is unreachable from outside the network anyway. -JustCheck never gets here.
     if (($ConfigPath -eq $ConfigFilePath) -and (-not (Test-Path -LiteralPath $ConfigPath))) {
+        Out-Debug "First run: default config '$ConfigPath' is missing; PAC present: $([bool]$pacUrl)."
         if ($pacUrl) {
             Out-Info "No configuration found. Attempting first-run Nexus auto-discovery..."
             $discovery = Get-BmcNexusDiscovery
@@ -1447,21 +1924,28 @@ function Start-BmcOrchestration {
     $config = Get-BmcConfig -Path $ConfigPath
     Out-Info "Configuration loaded from $ConfigPath"
 
-    $effectiveLogLevel = if ($PSBoundParameters.ContainsKey('LogLevel')) { $LogLevel }
-        elseif ($config.proxy -and ($null -ne $config.proxy.logLevel)) { [int]$config.proxy.logLevel }
-        else { 4 }
+    # Px runtime settings: command line > config (proxy.*) > built-in default. The source of each
+    # value is kept for the DEBUG trace of the Px launch.
+    $pxLogLevel = Resolve-BmcPxSetting -ConfigKey 'logLevel' -Config $config -Default 4 `
+        -IsExplicit $PSBoundParameters.ContainsKey('LogLevel') -ExplicitValue $LogLevel
+    $pxIdle = Resolve-BmcPxSetting -ConfigKey 'idleSeconds' -Config $config -Default 600 `
+        -IsExplicit $PSBoundParameters.ContainsKey('IdleSeconds') -ExplicitValue $IdleSeconds
+    $pxSockTimeout = Resolve-BmcPxSetting -ConfigKey 'sockTimeoutSeconds' -Config $config -Default 600 `
+        -IsExplicit $PSBoundParameters.ContainsKey('SockTimeoutSeconds') -ExplicitValue $SockTimeoutSeconds
 
-    $effectiveIdle = if ($PSBoundParameters.ContainsKey('IdleSeconds')) { $IdleSeconds }
-        elseif ($config.proxy -and ($null -ne $config.proxy.idleSeconds)) { [int]$config.proxy.idleSeconds }
-        else { 600 }
-
-    $effectiveSockTimeout = if ($PSBoundParameters.ContainsKey('SockTimeoutSeconds')) { $SockTimeoutSeconds }
-        elseif ($config.proxy -and ($null -ne $config.proxy.sockTimeoutSeconds)) { [int]$config.proxy.sockTimeoutSeconds }
-        else { 600 }
+    $effectiveLogLevel    = $pxLogLevel.Value
+    $effectiveIdle        = $pxIdle.Value
+    $effectiveSockTimeout = $pxSockTimeout.Value
+    $pxSettings = [ordered]@{
+        'log level (--log)'              = $pxLogLevel
+        'idle seconds (--idle)'          = $pxIdle
+        'socket timeout (--socktimeout)' = $pxSockTimeout
+    }
 
     $scenario = Get-BmcScenario -Config $config -PacUrl $pacUrl
     Out-Info "Detected network scenario: $scenario"
     $scenarioConfig = $config.scenarios.$scenario
+    Out-Debug "Scenario '$scenario' settings: proxy='$($scenarioConfig.proxy)', nexus=$($scenarioConfig.nexus)"
 
     # Verifies every tool once the environment is configured (read-only; see Test-BmcToolAccess).
     $checkTools = {
@@ -1472,6 +1956,7 @@ function Start-BmcOrchestration {
     }
 
     if ($ForceMode -eq 'direct') {
+        Out-Debug "Decision: -Force direct overrides scenario/PAC orchestration."
         Out-Info "Forced mode: direct."
         Enable-BmcDirectAccess
         Set-BmcNexusConfig -Config $config -Enabled $false
@@ -1480,18 +1965,23 @@ function Start-BmcOrchestration {
     }
 
     if ($ForceMode -eq 'proxy') {
+        Out-Debug "Decision: -Force proxy overrides scenario/PAC orchestration (PAC may be empty)."
         Out-Info "Forced mode: proxy."
         $targetPac = if ($pacUrl) { $pacUrl } else { '' }
         $pxBinary = Install-BmcPxProxy
         $pxProcess = Get-BmcRunningPxProcess -TargetPort $LocalPort
+        Write-BmcPxStateDebug -Label 'before launch' -LocalPort $LocalPort -Process $pxProcess
         if (-not $pxProcess) {
             Out-Info "Starting Px Proxy process..."
             $startArgs = Get-BmcPxArgument -PacUrl $targetPac -LocalPort $LocalPort `
                 -LogLevel $effectiveLogLevel -IdleSeconds $effectiveIdle -SockTimeoutSeconds $effectiveSockTimeout
+            Write-BmcPxLaunchDebug -Binary $pxBinary -ArgumentList $startArgs -LocalPort $LocalPort `
+                -PacUrl $targetPac -Setting $pxSettings
             Start-Process -FilePath $pxBinary -ArgumentList $startArgs -WindowStyle Hidden
             Start-Sleep -Seconds 2
 
             $pxProcess = Get-BmcRunningPxProcess -TargetPort $LocalPort
+            Write-BmcPxStateDebug -Label 'after launch (2s)' -LocalPort $LocalPort -Process $pxProcess
             if (-not $pxProcess) {
                 Out-Err "Failed to start Px Proxy."
                 Enable-BmcDirectAccess
@@ -1502,6 +1992,9 @@ function Start-BmcOrchestration {
         }
 
         Out-Succ "Px Proxy is running and operational."
+        if ($pxProcess -and ($null -eq $startArgs)) {
+            Out-Debug "Px was already running; nothing was passed to it by this run (it keeps the settings it started with)."
+        }
         Restore-BmcProxyEnvironment -LocalPort $LocalPort
         $nexusEnabled = if ($scenarioConfig) { [bool]$scenarioConfig.nexus } else { $false }
         Set-BmcNexusConfig -Config $config -Enabled $nexusEnabled
@@ -1511,6 +2004,7 @@ function Start-BmcOrchestration {
 
     # 1. Corporate PAC File from the Windows Registry
     if (-not $pacUrl) {
+        Out-Debug "Decision: no PAC URL in the registry -> Direct Access (Nexus off)."
         Out-Warn "No corporate PAC file detected in Windows Registry."
         Enable-BmcDirectAccess
         Set-BmcNexusConfig -Config $config -Enabled $false
@@ -1522,6 +2016,7 @@ function Start-BmcOrchestration {
 
     # Home-like scenarios explicitly request direct access regardless of PAC presence.
     if ($scenarioConfig -and $scenarioConfig.proxy -eq 'none') {
+        Out-Debug "Decision: scenario '$scenario' has proxy='none' -> Direct Access (Nexus off), Px is not started."
         Out-Info "Scenario '$scenario' requests direct access (proxy=none)."
         if ($scenario -eq 'Home') {
             Out-Warn "A corporate PAC file is configured but the corporate network was not detected. If you are on it, set detection.officeDnsSuffixPattern in $ConfigFilePath (run bmc -JustCheck to list the DNS suffixes and adapters seen)."
@@ -1537,7 +2032,9 @@ function Start-BmcOrchestration {
 
     # 2. Test PAC Endpoint Reachability
     $isPacAlive = Test-BmcPacEndpoint -PacUrl $pacUrl
+    Out-Debug "PAC endpoint reachability check for '$pacUrl': $isPacAlive"
     if (-not $isPacAlive) {
+        Out-Debug "Decision: PAC endpoint unreachable -> Direct Access (Nexus off)."
         Out-Warn "PAC file endpoint is unreachable. Corporate proxy might be unavailable."
         Enable-BmcDirectAccess
         Set-BmcNexusConfig -Config $config -Enabled $false
@@ -1549,15 +2046,20 @@ function Start-BmcOrchestration {
     $pxBinary = Install-BmcPxProxy
 
     # 4. Ensure Px Proxy is Running (Passing --pac directly via CLI)
+    Out-Debug "Decision: scenario '$scenario' uses the corporate proxy -> ensure Px is running on port $LocalPort."
     $pxProcess = Get-BmcRunningPxProcess -TargetPort $LocalPort
+    Write-BmcPxStateDebug -Label 'before launch' -LocalPort $LocalPort -Process $pxProcess
     if (-not $pxProcess) {
         Out-Info "Starting Px Proxy process with direct PAC file support..."
         $startArgs = Get-BmcPxArgument -PacUrl $pacUrl -LocalPort $LocalPort `
             -LogLevel $effectiveLogLevel -IdleSeconds $effectiveIdle -SockTimeoutSeconds $effectiveSockTimeout
+        Write-BmcPxLaunchDebug -Binary $pxBinary -ArgumentList $startArgs -LocalPort $LocalPort `
+            -PacUrl $pacUrl -Setting $pxSettings
         Start-Process -FilePath $pxBinary -ArgumentList $startArgs -WindowStyle Hidden
         Start-Sleep -Seconds 2
 
         $pxProcess = Get-BmcRunningPxProcess -TargetPort $LocalPort
+        Write-BmcPxStateDebug -Label 'after launch (2s)' -LocalPort $LocalPort -Process $pxProcess
         if (-not $pxProcess) {
             Out-Err "Failed to start Px Proxy."
             Enable-BmcDirectAccess
@@ -1568,6 +2070,9 @@ function Start-BmcOrchestration {
     }
 
     Out-Succ "Px Proxy is running and operational."
+    if ($pxProcess -and ($null -eq $startArgs)) {
+        Out-Debug "Px was already running; nothing was passed to it by this run (it keeps the settings it started with)."
+    }
 
     # 5. Set Environment Variables (and reconfigure tools via Restore-BmcProxyEnvironment).
     Restore-BmcProxyEnvironment -LocalPort $LocalPort
@@ -1580,9 +2085,62 @@ function Start-BmcOrchestration {
     & $checkTools "http://127.0.0.1:$LocalPort" $nexusEnabled $SkipToolCheck.IsPresent
 }
 
+function Get-BmcOrchestrationArgument {
+    <#
+    .SYNOPSIS
+        Builds the splat passed to Start-BmcOrchestration from the script-level parameters.
+    .DESCRIPTION
+        LogLevel, IdleSeconds and SockTimeoutSeconds are included ONLY when the user passed them
+        explicitly. They have defaults in this script, so always forwarding them made every value
+        look explicit and the proxy.* settings of the configuration file were never applied.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Collections.IDictionary] $BoundParameter,
+
+        [int] $Port = 3128,
+        [int] $LogLevel = 4,
+        [int] $IdleSeconds = 600,
+        [int] $SockTimeoutSeconds = 600,
+        [string] $Force,
+        [string] $ConfigPath,
+        [bool] $SkipToolCheck = $false
+    )
+
+    $result = @{
+        LocalPort     = $Port
+        SkipToolCheck = $SkipToolCheck
+    }
+    if ($BoundParameter.Contains('LogLevel'))           { $result['LogLevel'] = $LogLevel }
+    if ($BoundParameter.Contains('IdleSeconds'))        { $result['IdleSeconds'] = $IdleSeconds }
+    if ($BoundParameter.Contains('SockTimeoutSeconds')) { $result['SockTimeoutSeconds'] = $SockTimeoutSeconds }
+    if ($Force)      { $result['ForceMode'] = $Force }
+    if ($ConfigPath) { $result['ConfigPath'] = $ConfigPath }
+    return $result
+}
+
 # --- DotSource Guard ---
 if ($DotSourceOnly) {
     return
+}
+
+# --- DEBUG mode and GNU-style arguments (handled before any orchestration or side effect) ---
+# Positional tokens: the first one lands in $Command, the rest in $RemainingArguments.
+$cmdLine = Resolve-BmcCommandLine -Token (@($Command) + @($RemainingArguments))
+if ($cmdLine.Unknown.Count -gt 0) {
+    Out-Err "Unknown argument(s): $($cmdLine.Unknown -join ', '). Supported: the 'status' subcommand and the --debug flag (see bmc -Help)."
+    exit 2
+}
+$Command = $cmdLine.Command
+
+# '--debug' and the common -Debug switch are equivalent. -Debug also makes PowerShell prompt
+# (Inquire) on every debug message of every cmdlet, so the preference is reset: bmc only wants
+# the flag, not the interactive prompts.
+if ($cmdLine.Debug -or $PSBoundParameters.ContainsKey('Debug')) {
+    $DebugPreference = 'SilentlyContinue'
+    Set-BmcDebugMode -Enabled $true
+    Write-BmcStartupDebug -BoundParameter $PSBoundParameters
+    Out-Debug "DEBUG tracing enabled ($(if ($cmdLine.Debug) { '--debug' } else { '-Debug' }))."
 }
 
 # --- Informational switches (handled before any orchestration or side effect) ---
@@ -1610,26 +2168,19 @@ if ($Command -eq 'status') {
     Invoke-BmcDiagnosticCheck -TargetPort $Port
 } else {
     try {
-        $orchestrationArgs = @{
-            LocalPort          = $Port
-            SkipToolCheck      = $SkipToolCheck.IsPresent
-            LogLevel           = $LogLevel
-            IdleSeconds        = $IdleSeconds
-            SockTimeoutSeconds = $SockTimeoutSeconds
-        }
-        if ($PSBoundParameters.ContainsKey('LogLevel'))           { $orchestrationArgs['LogLevel'] = $LogLevel }
-        if ($PSBoundParameters.ContainsKey('IdleSeconds'))        { $orchestrationArgs['IdleSeconds'] = $IdleSeconds }
-        if ($PSBoundParameters.ContainsKey('SockTimeoutSeconds')) { $orchestrationArgs['SockTimeoutSeconds'] = $SockTimeoutSeconds }
-        if ($Force) {
-            $orchestrationArgs['ForceMode'] = $Force
-        }
-        if ($ConfigPath) {
-            $orchestrationArgs['ConfigPath'] = $ConfigPath
-        }
+        $orchestrationArgs = Get-BmcOrchestrationArgument -BoundParameter $PSBoundParameters `
+            -Port $Port -LogLevel $LogLevel -IdleSeconds $IdleSeconds -SockTimeoutSeconds $SockTimeoutSeconds `
+            -Force $Force -ConfigPath $ConfigPath -SkipToolCheck $SkipToolCheck.IsPresent
+        Out-Debug "Orchestration arguments: $((($orchestrationArgs.Keys | Sort-Object | ForEach-Object { "$_=$($orchestrationArgs[$_])" }) -join '; '))"
         Start-BmcOrchestration @orchestrationArgs
+        Out-Debug "Finished successfully after $($script:BmcDebugClock.ElapsedMilliseconds) ms."
     }
     catch {
         Out-Err "A critical error occurred during orchestration: $_"
+        Out-Debug "Exception type: $($_.Exception.GetType().FullName)"
+        Out-Debug "At: $($_.InvocationInfo.PositionMessage)"
+        Out-Debug "Stack trace: $($_.ScriptStackTrace)"
+        Out-Debug "Finished with error after $($script:BmcDebugClock.ElapsedMilliseconds) ms (exit code 1)."
         exit 1
     }
 }

@@ -50,6 +50,284 @@ Describe 'BusterMyConnection (bmc) - Unit Test Suite' {
         $Error.Clear()
     }
 
+    Context 'DEBUG tracing facility (--debug)' {
+        AfterEach {
+            Set-BmcDebugMode -Enabled $false
+        }
+
+        It 'Test-BmcDebugMode follows Set-BmcDebugMode' {
+            Test-BmcDebugMode | Should -Be $false
+            Set-BmcDebugMode -Enabled $true
+            Test-BmcDebugMode | Should -Be $true
+        }
+
+        It 'Out-Debug writes nothing while DEBUG mode is off' {
+            Mock Write-Host {}
+
+            Out-Debug 'invisible'
+
+            Should -Invoke Write-Host -Times 0 -Exactly
+        }
+
+        It 'Out-Debug writes one [DEBUG] line with timestamp and elapsed milliseconds when on' {
+            Mock Write-Host {}
+            Set-BmcDebugMode -Enabled $true
+
+            Out-Debug 'hello'
+
+            Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter {
+                $Object -match '^\[DEBUG\] \d{2}:\d{2}:\d{2}\.\d{3} \(\+\d+ms\) hello$'
+            }
+        }
+
+        It 'Out-Debug redacts credentials before printing' {
+            Mock Write-Host {}
+            Set-BmcDebugMode -Enabled $true
+
+            Out-Debug 'pac http://svc:s3cret@pac.corp.local/proxy.pac'
+
+            Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter {
+                $Object -match '\*\*\*:\*\*\*@pac\.corp\.local' -and $Object -notmatch 's3cret'
+            }
+        }
+
+        It 'Hide-BmcSecret masks <Name>' -TestCases @(
+            @{ Name = 'user:password in a URL';        Text = 'http://u:p@h:3128/x';       Expected = 'http://***:***@h:3128/x' }
+            @{ Name = 'a token-only userinfo';          Text = 'https://tok@host/';         Expected = 'https://***@host/' }
+            @{ Name = 'credentials inside a Px --pac'; Text = '--pac=http://a:b@pac/x.pac'; Expected = '--pac=http://***:***@pac/x.pac' }
+            @{ Name = 'a prefixed variable name';       Text = 'PX_PASSWORD=hunter2';       Expected = 'PX_PASSWORD=***' }
+            @{ Name = 'an Authorization header';        Text = 'Authorization: Bearer abc'; Expected = 'Authorization: ***' }
+        ) {
+            Hide-BmcSecret -Text $Text | Should -Be $Expected
+        }
+
+        It 'Hide-BmcSecret leaves harmless text untouched' {
+            Hide-BmcSecret -Text 'HTTPS_PROXY=http://127.0.0.1:3128' | Should -Be 'HTTPS_PROXY=http://127.0.0.1:3128'
+        }
+
+        It 'Get-BmcFlatProperty flattens nested objects and lists' {
+            $obj = '{ "a": { "b": 1, "c": { "d": "x" } }, "tools": ["Git", "Scoop"] }' | ConvertFrom-Json
+
+            $lines = @(Get-BmcFlatProperty -InputObject $obj)
+
+            $lines | Should -Contain 'a.b = 1'
+            $lines | Should -Contain 'a.c.d = x'
+            $lines | Should -Contain 'tools = [Git, Scoop]'
+        }
+
+        It 'Write-BmcConfigDebug traces one line per key only when DEBUG is on' {
+            Mock Out-Debug {}
+            $cfg = Get-BmcTemplateConfig | ConvertTo-Json -Depth 6 | ConvertFrom-Json
+
+            Write-BmcConfigDebug -Config $cfg -Source 'test'
+            Should -Invoke Out-Debug -Times 0 -Exactly
+
+            Set-BmcDebugMode -Enabled $true
+            Write-BmcConfigDebug -Config $cfg -Source 'test'
+            Should -Invoke Out-Debug -ParameterFilter { $Message -like '*detection.pacProbe = True' }
+        }
+    }
+
+    Context 'Resolve-BmcCommandLine (GNU-style arguments)' {
+        It 'Recognizes --debug in any case, before or after the subcommand' {
+            $result = Resolve-BmcCommandLine -Token @('--DEBUG', 'status')
+            $result.Debug   | Should -Be $true
+            $result.Command | Should -Be 'status'
+            @($result.Unknown).Count | Should -Be 0
+        }
+
+        It 'Returns no flag and no command for an empty token list' {
+            $result = Resolve-BmcCommandLine -Token $null
+            $result.Debug   | Should -Be $false
+            $result.Command | Should -BeNullOrEmpty
+        }
+
+        It 'Reports unsupported tokens as Unknown' {
+            $result = Resolve-BmcCommandLine -Token @('status', '--bogus', 'extra')
+            $result.Command | Should -Be 'status'
+            $result.Unknown | Should -Be @('--bogus', 'extra')
+        }
+    }
+
+    Context 'Resolve-BmcPxSetting (value and origin)' {
+        BeforeEach {
+            $script:cfg = '{ "proxy": { "logLevel": 3 } }' | ConvertFrom-Json
+        }
+
+        It 'Uses the command-line value when explicit' {
+            $r = Resolve-BmcPxSetting -ConfigKey 'logLevel' -Config $script:cfg -Default 4 -IsExplicit $true -ExplicitValue 1
+            $r.Value  | Should -Be 1
+            $r.Source | Should -Be 'command line'
+        }
+
+        It 'Falls back to the config value and names the key' {
+            $r = Resolve-BmcPxSetting -ConfigKey 'logLevel' -Config $script:cfg -Default 4
+            $r.Value  | Should -Be 3
+            $r.Source | Should -Be 'config (proxy.logLevel)'
+        }
+
+        It 'Falls back to the built-in default when the config has no such key' {
+            $r = Resolve-BmcPxSetting -ConfigKey 'idleSeconds' -Config $script:cfg -Default 600
+            $r.Value  | Should -Be 600
+            $r.Source | Should -Be 'built-in default'
+        }
+    }
+
+    Context 'Get-BmcOrchestrationArgument' {
+        It 'Forwards Px runtime settings only when they were passed explicitly' {
+            $bound = [ordered]@{ Port = 3128 }
+
+            $result = Get-BmcOrchestrationArgument -BoundParameter $bound -Port 3128 -LogLevel 4 -IdleSeconds 600 -SockTimeoutSeconds 600
+
+            $result.Keys | Should -Not -Contain 'LogLevel'
+            $result.Keys | Should -Not -Contain 'IdleSeconds'
+            $result.Keys | Should -Not -Contain 'SockTimeoutSeconds'
+            $result['LocalPort'] | Should -Be 3128
+        }
+
+        It 'Forwards the ones that were bound, plus -Force and -ConfigPath' {
+            $bound = [ordered]@{ LogLevel = 2; Force = 'direct' }
+
+            $result = Get-BmcOrchestrationArgument -BoundParameter $bound -Port 3000 -LogLevel 2 -Force 'direct' -ConfigPath 'C:\x\cfg.json' -SkipToolCheck $true
+
+            $result['LogLevel']      | Should -Be 2
+            $result['ForceMode']     | Should -Be 'direct'
+            $result['ConfigPath']    | Should -Be 'C:\x\cfg.json'
+            $result['SkipToolCheck'] | Should -Be $true
+            $result['LocalPort']     | Should -Be 3000
+        }
+    }
+
+    Context 'Write-BmcPxLaunchDebug (configuration handed to Px)' {
+        BeforeEach {
+            Mock Out-Debug {}
+            Mock Test-Path { return $false }
+            Mock Get-NetTCPConnection { return $null }
+            $script:pxArgs = @('--pac=http://svc:s3cret@pac.corp.local/proxy.pac', '--listen=127.0.0.1', '--port=3128', '--log=2', '--idle=600', '--socktimeout=600')
+            $script:pxSettings = [ordered]@{
+                'log level (--log)' = [PSCustomObject]@{ Value = 2; Source = 'config (proxy.logLevel)' }
+            }
+        }
+
+        AfterEach {
+            Set-BmcDebugMode -Enabled $false
+        }
+
+        It 'Traces nothing when DEBUG is off' {
+            Write-BmcPxLaunchDebug -Binary 'C:\px\px.exe' -ArgumentList $script:pxArgs -LocalPort 3128 -Setting $script:pxSettings
+
+            Should -Invoke Out-Debug -Times 0 -Exactly
+        }
+
+        It 'Traces the full command line, each argument and the origin of every setting' {
+            Set-BmcDebugMode -Enabled $true
+
+            Write-BmcPxLaunchDebug -Binary 'C:\px\px.exe' -ArgumentList $script:pxArgs -LocalPort 3128 `
+                -PacUrl 'http://svc:s3cret@pac.corp.local/proxy.pac' -Setting $script:pxSettings
+
+            Should -Invoke Out-Debug -ParameterFilter { $Message -like 'Px launch: command line:*C:\px\px.exe*--port=3128*--log=2*' }
+            Should -Invoke Out-Debug -ParameterFilter { $Message -eq '  arg: --listen=127.0.0.1' }
+            Should -Invoke Out-Debug -ParameterFilter { $Message -like 'Px launch: log level (--log) = 2  `[from config (proxy.logLevel)`]' }
+            Should -Invoke Out-Debug -ParameterFilter { $Message -like 'Px launch: Px will listen on 127.0.0.1:3128*' }
+            Should -Invoke Out-Debug -ParameterFilter { $Message -like 'Px launch: port 3128 is free*' }
+        }
+
+        It 'Reports when the port is already taken' {
+            Set-BmcDebugMode -Enabled $true
+            Mock Get-NetTCPConnection { return [PSCustomObject]@{ OwningProcess = 777 } }
+
+            Write-BmcPxLaunchDebug -Binary 'C:\px\px.exe' -ArgumentList $script:pxArgs -LocalPort 3128
+
+            Should -Invoke Out-Debug -ParameterFilter { $Message -like 'Px launch: port 3128 is ALREADY listening*777*' }
+        }
+    }
+
+    Context 'DEBUG trace of detection and execution' {
+        AfterEach {
+            Set-BmcDebugMode -Enabled $false
+        }
+
+        It 'Get-BmcScenario traces the evidence and the final decision' {
+            Mock Out-Debug {}
+            Mock Get-NetAdapter { return @([PSCustomObject]@{ Status = 'Up'; Name = 'Ethernet'; InterfaceDescription = 'Intel NIC' }) }
+            Mock Get-DnsClient { return @([PSCustomObject]@{ ConnectionSpecificSuffix = 'lan' }) }
+            $cfg = Get-BmcTemplateConfig | ConvertTo-Json -Depth 6 | ConvertFrom-Json
+
+            $null = Get-BmcScenario -Config $cfg
+
+            Should -Invoke Out-Debug -ParameterFilter { $Message -like "*adapter 'Ethernet'*matches VPN pattern: False" }
+            Should -Invoke Out-Debug -ParameterFilter { $Message -like "*DNS suffix 'lan'*matches office pattern: False" }
+            Should -Invoke Out-Debug -ParameterFilter { $Message -like 'Scenario decision: Home*' }
+        }
+
+        It 'Invoke-BmcCli traces command, output and exit code' -Skip:($env:OS -ne 'Windows_NT') {
+            Mock Out-Debug {}
+            Set-BmcDebugMode -Enabled $true
+
+            $null = Invoke-BmcCli -Tool 'cmd.exe' -Arguments @('/c', 'echo hi & exit 3')
+
+            Should -Invoke Out-Debug -ParameterFilter { $Message -like 'CLI exec: cmd.exe /c*' }
+            Should -Invoke Out-Debug -ParameterFilter { $Message -like 'CLI out: hi*' }
+            Should -Invoke Out-Debug -ParameterFilter { $Message -like 'CLI exit code: 3*' }
+        }
+
+        It 'Write-BmcStartupDebug traces version, environment and the bound parameters' {
+            Mock Out-Debug {}
+            Set-BmcDebugMode -Enabled $true
+
+            Write-BmcStartupDebug -BoundParameter ([ordered]@{ Port = 3128; Force = 'direct' })
+
+            Should -Invoke Out-Debug -ParameterFilter { $Message -like 'bmc version: *' }
+            Should -Invoke Out-Debug -ParameterFilter { $Message -like 'PowerShell: *' }
+            Should -Invoke Out-Debug -ParameterFilter { $Message -eq 'Bound parameters: Port=3128; Force=direct' }
+        }
+
+        It 'Write-BmcPxStateDebug traces the PIDs, or their absence' {
+            Mock Out-Debug {}
+            Set-BmcDebugMode -Enabled $true
+
+            Write-BmcPxStateDebug -Label 'probe' -LocalPort 3128 -Process $null
+            Write-BmcPxStateDebug -Label 'probe' -LocalPort 3128 -Process ([PSCustomObject]@{ Id = 5150 })
+
+            Should -Invoke Out-Debug -ParameterFilter { $Message -eq 'Px state (probe): no Px process detected on port 3128.' }
+            Should -Invoke Out-Debug -ParameterFilter { $Message -like 'Px state (probe): PID 5150*' }
+        }
+
+        It 'Test-BmcHttpAccess traces the request and its outcome' {
+            Mock Out-Debug {}
+
+            $null = Test-BmcHttpAccess -Url 'http://127.0.0.1:65534/' -TimeoutSeconds 1
+
+            Should -Invoke Out-Debug -ParameterFilter { $Message -like 'HTTP probe: HEAD http://127.0.0.1:65534/ direct (no proxy)*' }
+            Should -Invoke Out-Debug -ParameterFilter { $Message -like 'HTTP probe: http://127.0.0.1:65534/ -> success=False*' }
+        }
+    }
+
+    Context 'Script entrypoint (--debug)' {
+        BeforeAll {
+            $script:bmcScript = Join-Path -Path $PSScriptRoot -ChildPath 'bmc.ps1'
+        }
+
+        It 'Enables DEBUG tracing with --debug and still honours -Version' {
+            $text = (& $script:bmcScript --debug -Version *>&1 | Out-String)
+
+            $text | Should -Match '\[DEBUG\] .* bmc version: '
+            $text | Should -Match 'DEBUG tracing enabled \(--debug\)'
+        }
+
+        It 'Prints no DEBUG line without the flag' {
+            $text = (& $script:bmcScript -Version *>&1 | Out-String)
+
+            $text | Should -Not -Match '\[DEBUG\]'
+        }
+
+        It 'Rejects unknown arguments with exit code 2' {
+            $null = & $script:bmcScript --bogus *>&1
+
+            $LASTEXITCODE | Should -Be 2
+        }
+    }
+
     Context 'Get-BmcConfig' {
         BeforeEach {
             $script:cfgPath = Join-Path -Path $TestDrive -ChildPath 'bmc.config.json'
@@ -910,6 +1188,57 @@ Describe 'BusterMyConnection (bmc) - Unit Test Suite' {
                 $ArgumentList -contains '--socktimeout=600'
             }
             Should -Invoke Restore-BmcProxyEnvironment -Exactly 1
+        }
+
+        It 'Takes Px runtime settings from the config when they are not explicit' {
+            Mock Get-BmcPacUrlFromRegistry { return 'http://pac.corp.local/proxy.pac' }
+            Mock Test-BmcPacEndpoint { return $true }
+            Mock Install-BmcPxProxy { return 'C:\scoop\apps\px\current\px.exe' }
+            Mock Get-BmcConfig {
+                $c = Get-BmcTemplateConfig | ConvertTo-Json -Depth 6 | ConvertFrom-Json
+                $c.proxy.logLevel = 2
+                $c.proxy.idleSeconds = 30
+                $c.proxy.sockTimeoutSeconds = 45
+                return $c
+            }
+            Mock Write-BmcPxLaunchDebug {}
+            $script:pxStarted = $false
+            Mock Get-BmcRunningPxProcess {
+                if ($script:pxStarted) { return [PSCustomObject]@{ Id = 1010 } }
+                return $null
+            }
+            Mock Start-Process { $script:pxStarted = $true; return $null }
+            Mock Restore-BmcProxyEnvironment {}
+
+            Start-BmcOrchestration -LocalPort 3128
+
+            Should -Invoke Start-Process -Exactly 1 -ParameterFilter {
+                $ArgumentList -contains '--log=2' -and $ArgumentList -contains '--idle=30' -and $ArgumentList -contains '--socktimeout=45'
+            }
+            Should -Invoke Write-BmcPxLaunchDebug -Exactly 1 -ParameterFilter {
+                $Setting['log level (--log)'].Source -eq 'config (proxy.logLevel)'
+            }
+        }
+
+        It 'Lets an explicit -LogLevel win over the config and records its origin' {
+            Mock Get-BmcPacUrlFromRegistry { return 'http://pac.corp.local/proxy.pac' }
+            Mock Test-BmcPacEndpoint { return $true }
+            Mock Install-BmcPxProxy { return 'C:\scoop\apps\px\current\px.exe' }
+            Mock Write-BmcPxLaunchDebug {}
+            $script:pxStarted = $false
+            Mock Get-BmcRunningPxProcess {
+                if ($script:pxStarted) { return [PSCustomObject]@{ Id = 1010 } }
+                return $null
+            }
+            Mock Start-Process { $script:pxStarted = $true; return $null }
+            Mock Restore-BmcProxyEnvironment {}
+
+            Start-BmcOrchestration -LocalPort 3128 -LogLevel 1
+
+            Should -Invoke Start-Process -Exactly 1 -ParameterFilter { $ArgumentList -contains '--log=1' }
+            Should -Invoke Write-BmcPxLaunchDebug -Exactly 1 -ParameterFilter {
+                $Setting['log level (--log)'].Source -eq 'command line'
+            }
         }
 
         It 'Supports forcing direct mode via -ForceMode direct' {
