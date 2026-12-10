@@ -34,9 +34,10 @@
     8. First-run Nexus auto-discovery (inherits from existing npm/pip/uv config; interactive
        fallback with Sonatype Nexus REST API introspection).
 
-.PARAMETER Command
-    Optional subcommand. Supports 'status' (e.g. `bmc status`) to report current scenario,
-    Px Proxy status, and related proxy/Nexus environment variables.
+.PARAMETER Status
+    Reports the current scenario, Px Proxy status and the related proxy/Nexus environment
+    variables, then exits without changing anything. The legacy positional form `bmc status`
+    is still accepted.
 
 .PARAMETER JustCheck
     Executes in read-only diagnostic mode. Never creates or mutates the configuration file.
@@ -57,8 +58,10 @@
 .PARAMETER SockTimeoutSeconds
     Specifies the --socktimeout value in seconds passed to Px Proxy. Default is 600.
 
-.PARAMETER Force
-    Forces a specific connection mode ('proxy' or 'direct'), overriding scenario/PAC orchestration.
+.PARAMETER Mode
+    Forces a connection mode, overriding the scenario/PAC orchestration: Proxy (start Px and
+    route tools through it) or Direct (clear every proxy setting). Omit it for the automatic
+    behavior. The former name -Force is still accepted as an alias.
 
 .PARAMETER SkipToolCheck
     Skips the post-configuration access check of Git, Scoop, npm and uv.
@@ -67,10 +70,6 @@
     Path to the bmc JSON configuration file. Defaults to %LOCALAPPDATA%\bmc\bmc.config.json.
     When absent, the built-in template config (Get-BmcTemplateConfig) is used, and on the first
     orchestration run bmc attempts to auto-discover the corporate Nexus and materialise the file.
-
-.PARAMETER RemainingArguments
-    Receives GNU-style long flags that PowerShell does not bind to a named parameter. Currently
-    supports '--debug' (see NOTES); any other token is rejected with an error.
 
 .PARAMETER Version
     Prints the bmc version and exits without touching the system.
@@ -82,45 +81,54 @@
     bmc
 
 .EXAMPLE
-    bmc status
+    bmc -Status
 
 .EXAMPLE
-    bmc -Force direct
+    bmc -Mode Direct
 
 .EXAMPLE
     bmc -JustCheck
 
 .EXAMPLE
-    bmc --debug
+    bmc -Debug
 
     Runs the normal orchestration with DEBUG tracing: environment, parsed configuration, scenario
     detection evidence, every external command with its exit code, and the exact configuration
     (binary, arguments, effective values and where each came from) passed to Px Proxy.
 
 .EXAMPLE
-    bmc status --debug
+    bmc -Status -Debug
+
+.EXAMPLE
+    bmc -Debug *> "$env:TEMP\bmc-debug.log"
+
+    Saves the whole run, DEBUG lines included, to a file (Write-Host output travels on the
+    information stream, which *> redirects).
 
 .NOTES
-    DEBUG tracing is enabled with '--debug' (or the PowerShell common switch -Debug; both are
-    equivalent). Lines are prefixed with [DEBUG], a wall-clock timestamp and the milliseconds
-    elapsed since the run started. Debug output goes to the console only; it never changes the
-    behavior of the run. Secrets are redacted before printing: credentials embedded in URLs
-    (scheme://user:pass@host) and values that follow password/token/secret/apikey/authorization.
-    Note that -Debug normally makes PowerShell prompt on every debug message of every cmdlet; bmc
-    switches that prompting off and only uses the flag to enable its own tracing.
+    DEBUG tracing uses the PowerShell common parameter -Debug (or $DebugPreference = 'Continue'
+    in the calling session). Lines are prefixed with [DEBUG], a wall-clock timestamp and the
+    milliseconds elapsed since the run started. Tracing never changes the behavior of the run.
+    Secrets are redacted before printing (in every bmc message, not only DEBUG): credentials
+    embedded in URLs (scheme://user:pass@host) and values that follow password, token, secret,
+    apikey or authorization. In Windows PowerShell 5.1, -Debug would also make every cmdlet
+    prompt (Inquire) on its own debug messages; bmc turns that off and uses the flag only for
+    its own tracing.
+
+    Parameter names follow PowerShell conventions. Compatibility forms still accepted:
+    `bmc status` for -Status and -Force <mode> for -Mode <mode>.
 #>
 
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
-    # Optional positional subcommand (e.g. `bmc status`).
-    # Validated after parsing (Resolve-BmcCommandLine) so that GNU-style flags such as --debug can
-    # appear before or after it.
-    [Parameter(Position = 0)]
-    [ArgumentCompleter({
-        param($commandName, $parameterName, $wordToComplete)
-        'status' | Where-Object { $_ -like "$wordToComplete*" }
-    })]
+    # Legacy positional subcommand (`bmc status`), kept for compatibility and hidden from
+    # completion. -Status is the documented form.
+    [Parameter(Position = 0, DontShow = $true)]
+    [ValidateSet('status')]
     [string] $Command,
+
+    # Read-only status report.
+    [switch] $Status,
 
     # Read-only diagnostic mode. Alias -Check mirrors the common POSIX intent of a dry inspection.
     [Alias('Check')]
@@ -140,9 +148,11 @@ param(
 
     [int] $SockTimeoutSeconds = 600,
 
-    # Force connection mode ('proxy' or 'direct').
-    [ValidateSet('proxy', 'direct')]
-    [string] $Force,
+    # Forced connection mode. In PowerShell -Force is conventionally a switch that skips
+    # confirmations, so the mode got its own name; -Force stays as a compatibility alias.
+    [Alias('Force')]
+    [ValidateSet('Proxy', 'Direct')]
+    [string] $Mode,
 
     # Explicit config path override. -c is the conventional one-letter alias for a config file.
     [Alias('c')]
@@ -156,11 +166,7 @@ param(
 
     # -h and -? are the near-universal short forms for a help query.
     [Alias('h', '?')]
-    [switch] $Help,
-
-    # GNU-style long flags (--debug). PowerShell passes '--x' tokens through as plain arguments.
-    [Parameter(ValueFromRemainingArguments = $true)]
-    [string[]] $RemainingArguments
+    [switch] $Help
 )
 
 # Global Constants & Paths
@@ -174,28 +180,28 @@ $RegSettingsKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Sett
 function Out-Info {
     [System.Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '')]
     param([string] $Message)
-    Write-Host "[INFO] $Message" -ForegroundColor Cyan
+    Write-Host "[INFO] $(Hide-BmcSecret -Text $Message)" -ForegroundColor Cyan
 }
 
 function Out-Warn {
     [System.Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '')]
     param([string] $Message)
-    Write-Host "[WARN] $Message" -ForegroundColor Yellow
+    Write-Host "[WARN] $(Hide-BmcSecret -Text $Message)" -ForegroundColor Yellow
 }
 
 function Out-Err {
     [System.Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '')]
     param([string] $Message)
-    Write-Host "[ERROR] $Message" -ForegroundColor Red
+    Write-Host "[ERROR] $(Hide-BmcSecret -Text $Message)" -ForegroundColor Red
 }
 
 function Out-Succ {
     [System.Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '')]
     param([string] $Message)
-    Write-Host "[SUCCESS] $Message" -ForegroundColor Green
+    Write-Host "[SUCCESS] $(Hide-BmcSecret -Text $Message)" -ForegroundColor Green
 }
 
-# --- DEBUG tracing (enabled with --debug / -Debug) ---------------------------
+# --- DEBUG tracing (enabled with the common parameter -Debug) -----------------
 # State lives in script scope and is changed only through Set-BmcDebugMode, so tests and the
 # entrypoint share one switch. Every Out-Debug call is a no-op while the switch is off, so the
 # tracing never alters behavior or cost of a normal run.
@@ -316,45 +322,6 @@ function Write-BmcConfigDebug {
     Out-Debug "Effective configuration (source: $Source):"
     foreach ($line in @(Get-BmcFlatProperty -InputObject $Config)) {
         Out-Debug "  $line"
-    }
-}
-
-function Resolve-BmcCommandLine {
-    <#
-    .SYNOPSIS
-        Splits the raw positional tokens into the subcommand and GNU-style flags.
-    .DESCRIPTION
-        PowerShell binds '-Name' tokens to parameters but hands '--name' tokens over as plain
-        arguments, so they are interpreted here. Supported: the 'status' subcommand and the
-        '--debug' flag. Returns Debug, Command and Unknown (everything not understood).
-    #>
-    param(
-        [AllowNull()]
-        [string[]] $Token
-    )
-
-    $debugFlag = $false
-    $command   = $null
-    $unknown   = New-Object System.Collections.Generic.List[string]
-
-    foreach ($item in @($Token)) {
-        if ([string]::IsNullOrWhiteSpace($item)) { continue }
-
-        if ($item -ieq '--debug') {
-            $debugFlag = $true
-        }
-        elseif ($item -ieq 'status' -and -not $command) {
-            $command = 'status'
-        }
-        else {
-            $unknown.Add($item)
-        }
-    }
-
-    return [PSCustomObject]@{
-        Debug   = $debugFlag
-        Command = $command
-        Unknown = $unknown.ToArray()
     }
 }
 
@@ -1416,7 +1383,8 @@ function Write-BmcPxStateDebug {
     }
 
     foreach ($item in @($Process)) {
-        $started = try { $item.StartTime.ToString('HH:mm:ss') } catch { 'unknown' }
+        $started = 'unknown'
+        try { $started = $item.StartTime.ToString('HH:mm:ss') } catch { $started = 'unknown' }
         Out-Debug "Px state ($Label): PID $($item.Id), started $started"
     }
 }
@@ -2102,19 +2070,24 @@ function Get-BmcOrchestrationArgument {
         [int] $LogLevel = 4,
         [int] $IdleSeconds = 600,
         [int] $SockTimeoutSeconds = 600,
-        [string] $Force,
+        [string] $Mode,
         [string] $ConfigPath,
         [bool] $SkipToolCheck = $false
     )
+
+    # Windows PowerShell 5.1: $PSBoundParameters is a Dictionary[string, object] whose
+    # Contains(key) is an explicit interface member that PS 5.1 cannot call (PS 7 can). Testing
+    # the Keys collection works for every IDictionary on both versions.
+    $bound = @($BoundParameter.Keys)
 
     $result = @{
         LocalPort     = $Port
         SkipToolCheck = $SkipToolCheck
     }
-    if ($BoundParameter.Contains('LogLevel'))           { $result['LogLevel'] = $LogLevel }
-    if ($BoundParameter.Contains('IdleSeconds'))        { $result['IdleSeconds'] = $IdleSeconds }
-    if ($BoundParameter.Contains('SockTimeoutSeconds')) { $result['SockTimeoutSeconds'] = $SockTimeoutSeconds }
-    if ($Force)      { $result['ForceMode'] = $Force }
+    if ($bound -contains 'LogLevel')           { $result['LogLevel'] = $LogLevel }
+    if ($bound -contains 'IdleSeconds')        { $result['IdleSeconds'] = $IdleSeconds }
+    if ($bound -contains 'SockTimeoutSeconds') { $result['SockTimeoutSeconds'] = $SockTimeoutSeconds }
+    if ($Mode)       { $result['ForceMode'] = $Mode.ToLowerInvariant() }
     if ($ConfigPath) { $result['ConfigPath'] = $ConfigPath }
     return $result
 }
@@ -2124,23 +2097,27 @@ if ($DotSourceOnly) {
     return
 }
 
-# --- DEBUG mode and GNU-style arguments (handled before any orchestration or side effect) ---
-# Positional tokens: the first one lands in $Command, the rest in $RemainingArguments.
-$cmdLine = Resolve-BmcCommandLine -Token (@($Command) + @($RemainingArguments))
-if ($cmdLine.Unknown.Count -gt 0) {
-    Out-Err "Unknown argument(s): $($cmdLine.Unknown -join ', '). Supported: the 'status' subcommand and the --debug flag (see bmc -Help)."
-    exit 2
+# --- DEBUG mode (handled before any orchestration or side effect) ---
+# Enabled by the common parameter -Debug (-Debug:$false disables it) or, as with any advanced
+# command, by a caller whose $DebugPreference already asks for debug output. In Windows
+# PowerShell 5.1 -Debug sets $DebugPreference = 'Inquire', which would make cmdlets prompt on
+# their own debug messages; bmc only wants the flag, so the preference is reset.
+$debugRequested = if ($PSBoundParameters.ContainsKey('Debug')) {
+    [bool]$PSBoundParameters['Debug']
+} else {
+    $DebugPreference -in 'Continue', 'Inquire', 'Stop'
 }
-$Command = $cmdLine.Command
 
-# '--debug' and the common -Debug switch are equivalent. -Debug also makes PowerShell prompt
-# (Inquire) on every debug message of every cmdlet, so the preference is reset: bmc only wants
-# the flag, not the interactive prompts.
-if ($cmdLine.Debug -or $PSBoundParameters.ContainsKey('Debug')) {
+if ($debugRequested) {
     $DebugPreference = 'SilentlyContinue'
     Set-BmcDebugMode -Enabled $true
     Write-BmcStartupDebug -BoundParameter $PSBoundParameters
-    Out-Debug "DEBUG tracing enabled ($(if ($cmdLine.Debug) { '--debug' } else { '-Debug' }))."
+    Out-Debug "DEBUG tracing enabled."
+}
+
+# Legacy positional form `bmc status` maps to -Status.
+if ($Command -eq 'status') {
+    $Status = [switch]$true
 }
 
 # --- Informational switches (handled before any orchestration or side effect) ---
@@ -2158,7 +2135,7 @@ if ($Help) {
 }
 
 # Core Logic Execution Entrypoint
-if ($Command -eq 'status') {
+if ($Status) {
     $statusArgs = @{ TargetPort = $Port }
     if ($ConfigPath) {
         $statusArgs['Path'] = $ConfigPath
@@ -2170,7 +2147,7 @@ if ($Command -eq 'status') {
     try {
         $orchestrationArgs = Get-BmcOrchestrationArgument -BoundParameter $PSBoundParameters `
             -Port $Port -LogLevel $LogLevel -IdleSeconds $IdleSeconds -SockTimeoutSeconds $SockTimeoutSeconds `
-            -Force $Force -ConfigPath $ConfigPath -SkipToolCheck $SkipToolCheck.IsPresent
+            -Mode $Mode -ConfigPath $ConfigPath -SkipToolCheck $SkipToolCheck.IsPresent
         Out-Debug "Orchestration arguments: $((($orchestrationArgs.Keys | Sort-Object | ForEach-Object { "$_=$($orchestrationArgs[$_])" }) -join '; '))"
         Start-BmcOrchestration @orchestrationArgs
         Out-Debug "Finished successfully after $($script:BmcDebugClock.ElapsedMilliseconds) ms."

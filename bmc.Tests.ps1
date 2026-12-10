@@ -50,7 +50,7 @@ Describe 'BusterMyConnection (bmc) - Unit Test Suite' {
         $Error.Clear()
     }
 
-    Context 'DEBUG tracing facility (--debug)' {
+    Context 'DEBUG tracing facility (-Debug)' {
         AfterEach {
             Set-BmcDebugMode -Enabled $false
         }
@@ -128,27 +128,6 @@ Describe 'BusterMyConnection (bmc) - Unit Test Suite' {
         }
     }
 
-    Context 'Resolve-BmcCommandLine (GNU-style arguments)' {
-        It 'Recognizes --debug in any case, before or after the subcommand' {
-            $result = Resolve-BmcCommandLine -Token @('--DEBUG', 'status')
-            $result.Debug   | Should -Be $true
-            $result.Command | Should -Be 'status'
-            @($result.Unknown).Count | Should -Be 0
-        }
-
-        It 'Returns no flag and no command for an empty token list' {
-            $result = Resolve-BmcCommandLine -Token $null
-            $result.Debug   | Should -Be $false
-            $result.Command | Should -BeNullOrEmpty
-        }
-
-        It 'Reports unsupported tokens as Unknown' {
-            $result = Resolve-BmcCommandLine -Token @('status', '--bogus', 'extra')
-            $result.Command | Should -Be 'status'
-            $result.Unknown | Should -Be @('--bogus', 'extra')
-        }
-    }
-
     Context 'Resolve-BmcPxSetting (value and origin)' {
         BeforeEach {
             $script:cfg = '{ "proxy": { "logLevel": 3 } }' | ConvertFrom-Json
@@ -174,8 +153,22 @@ Describe 'BusterMyConnection (bmc) - Unit Test Suite' {
     }
 
     Context 'Get-BmcOrchestrationArgument' {
+        BeforeAll {
+            # Returns the genuine $PSBoundParameters object (PSBoundParametersDictionary). A hashtable
+            # or [ordered] dictionary would hide the Windows PowerShell 5.1 Contains(key) failure.
+            function New-TestBoundParameter {
+                [CmdletBinding()]
+                param([int] $Port, [int] $LogLevel, [int] $IdleSeconds, [int] $SockTimeoutSeconds, [string] $Mode)
+                return , $PSBoundParameters
+            }
+        }
+
+        It 'Receives a real PSBoundParametersDictionary in these tests' {
+            (New-TestBoundParameter -Port 1).GetType().Name | Should -Be 'PSBoundParametersDictionary'
+        }
+
         It 'Forwards Px runtime settings only when they were passed explicitly' {
-            $bound = [ordered]@{ Port = 3128 }
+            $bound = New-TestBoundParameter -Port 3128
 
             $result = Get-BmcOrchestrationArgument -BoundParameter $bound -Port 3128 -LogLevel 4 -IdleSeconds 600 -SockTimeoutSeconds 600
 
@@ -185,10 +178,10 @@ Describe 'BusterMyConnection (bmc) - Unit Test Suite' {
             $result['LocalPort'] | Should -Be 3128
         }
 
-        It 'Forwards the ones that were bound, plus -Force and -ConfigPath' {
-            $bound = [ordered]@{ LogLevel = 2; Force = 'direct' }
+        It 'Forwards the ones that were bound, plus -Mode (lower-cased) and -ConfigPath' {
+            $bound = New-TestBoundParameter -LogLevel 2 -Mode 'Direct'
 
-            $result = Get-BmcOrchestrationArgument -BoundParameter $bound -Port 3000 -LogLevel 2 -Force 'direct' -ConfigPath 'C:\x\cfg.json' -SkipToolCheck $true
+            $result = Get-BmcOrchestrationArgument -BoundParameter $bound -Port 3000 -LogLevel 2 -Mode 'Direct' -ConfigPath 'C:\x\cfg.json' -SkipToolCheck $true
 
             $result['LogLevel']      | Should -Be 2
             $result['ForceMode']     | Should -Be 'direct'
@@ -303,16 +296,22 @@ Describe 'BusterMyConnection (bmc) - Unit Test Suite' {
         }
     }
 
-    Context 'Script entrypoint (--debug)' {
+    Context 'Script entrypoint (PowerShell-style parameters)' {
         BeforeAll {
             $script:bmcScript = Join-Path -Path $PSScriptRoot -ChildPath 'bmc.ps1'
         }
 
-        It 'Enables DEBUG tracing with --debug and still honours -Version' {
-            $text = (& $script:bmcScript --debug -Version *>&1 | Out-String)
+        It 'Enables DEBUG tracing with -Debug and still honours -Version' {
+            $text = (& $script:bmcScript -Debug -Version *>&1 | Out-String)
 
             $text | Should -Match '\[DEBUG\] .* bmc version: '
-            $text | Should -Match 'DEBUG tracing enabled \(--debug\)'
+            $text | Should -Match 'DEBUG tracing enabled\.'
+        }
+
+        It 'Does not trace with -Debug:$false' {
+            $text = (& $script:bmcScript -Debug:$false -Version *>&1 | Out-String)
+
+            $text | Should -Not -Match '\[DEBUG\]'
         }
 
         It 'Prints no DEBUG line without the flag' {
@@ -321,10 +320,22 @@ Describe 'BusterMyConnection (bmc) - Unit Test Suite' {
             $text | Should -Not -Match '\[DEBUG\]'
         }
 
-        It 'Rejects unknown arguments with exit code 2' {
-            $null = & $script:bmcScript --bogus *>&1
+        It 'Rejects the GNU-style --debug token' {
+            { & $script:bmcScript --debug } | Should -Throw
+        }
 
-            $LASTEXITCODE | Should -Be 2
+        It 'Rejects an unknown parameter' {
+            { & $script:bmcScript -Bogus } | Should -Throw
+        }
+
+        It 'Rejects an invalid -Mode value' {
+            { & $script:bmcScript -Mode 'Sideways' } | Should -Throw
+        }
+
+        It 'Accepts the legacy -Force alias and the positional status form' {
+            $command = Get-Command -Name $script:bmcScript
+            $command.Parameters['Mode'].Aliases | Should -Contain 'Force'
+            $command.Parameters['Command'].Attributes.ValidValues | Should -Contain 'status'
         }
     }
 
