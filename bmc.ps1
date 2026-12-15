@@ -2,7 +2,7 @@
 
 <#PSScriptInfo
 
-.VERSION 3.4.0
+.VERSION 4.0.0
 .AUTHOR Yorga Babuscan
 .COMPANYNAME Yorga Babuscan
 .COPYRIGHT (c) Yorga Babuscan <yorgabr@gmail.com>. All rights reserved.
@@ -58,10 +58,13 @@
 .PARAMETER SockTimeoutSeconds
     Specifies the --socktimeout value in seconds passed to Px Proxy. Default is 600.
 
-.PARAMETER Mode
-    Forces a connection mode, overriding the scenario/PAC orchestration: Proxy (start Px and
-    route tools through it) or Direct (clear every proxy setting). Omit it for the automatic
-    behavior. The former name -Force is still accepted as an alias.
+.PARAMETER Scenario
+    Skips network detection and applies a scenario directly:
+    - Office: starts Px with the registry PAC (even if the PAC endpoint does not answer), routes
+      the tools through it and points uv/pip/npm at the corporate Nexus.
+    - Home: clears every proxy setting and points uv/pip/npm at the public indexes (PyPI and the
+      npm registry), because the corporate Nexus is reachable only from the office.
+    Omit it for automatic detection (which can also report Vpn).
 
 .PARAMETER SkipToolCheck
     Skips the post-configuration access check of Git, Scoop, npm and uv.
@@ -84,7 +87,7 @@
     bmc -Status
 
 .EXAMPLE
-    bmc -Mode Direct
+    bmc -Scenario Home
 
 .EXAMPLE
     bmc -JustCheck
@@ -115,8 +118,15 @@
     prompt (Inquire) on its own debug messages; bmc turns that off and uses the flag only for
     its own tracing.
 
-    Parameter names follow PowerShell conventions. Compatibility forms still accepted:
-    `bmc status` for -Status and -Force <mode> for -Mode <mode>.
+    Package indexes: in Office bmc sets UV_DEFAULT_INDEX and PIP_INDEX_URL to the Nexus URLs;
+    everywhere else it sets them to the public indexes (publicIndex.* in the config). Both are
+    written to the current process and to the user environment (HKCU\Environment), so terminals
+    opened afterwards inherit them. Environment variables take precedence over uv.toml and pip.ini,
+    so a Nexus index kept in %APPDATA%\uv\uv.toml no longer applies at home; uv.toml itself is
+    never modified. npm gets an explicit `registry` in the user .npmrc.
+
+    Parameter names follow PowerShell conventions. Compatibility form still accepted:
+    `bmc status` for -Status.
 #>
 
 [CmdletBinding(SupportsShouldProcess = $true)]
@@ -148,11 +158,9 @@ param(
 
     [int] $SockTimeoutSeconds = 600,
 
-    # Forced connection mode. In PowerShell -Force is conventionally a switch that skips
-    # confirmations, so the mode got its own name; -Force stays as a compatibility alias.
-    [Alias('Force')]
-    [ValidateSet('Proxy', 'Direct')]
-    [string] $Mode,
+    # Forced scenario; omit for automatic detection.
+    [ValidateSet('Office', 'Home')]
+    [string] $Scenario,
 
     # Explicit config path override. -c is the conventional one-letter alias for a config file.
     [Alias('c')]
@@ -170,7 +178,7 @@ param(
 )
 
 # Global Constants & Paths
-$SCRIPT_VERSION = '3.4.0'
+$SCRIPT_VERSION = '4.0.0'
 $BmcAppDataPath = Join-Path -Path $env:LOCALAPPDATA -ChildPath 'bmc'
 $StateFilePath   = Join-Path -Path $BmcAppDataPath -ChildPath 'state.json'
 $ConfigFilePath  = Join-Path -Path $BmcAppDataPath -ChildPath 'bmc.config.json'
@@ -365,7 +373,7 @@ function Write-BmcStartupDebug {
         Out-Debug "Bound parameters: (none)"
     }
 
-    foreach ($name in 'HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'ALL_PROXY', 'NO_PROXY', 'UV_INDEX_URL', 'PIP_INDEX_URL') {
+    foreach ($name in 'HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'ALL_PROXY', 'NO_PROXY', 'UV_DEFAULT_INDEX', 'UV_INDEX_URL', 'PIP_INDEX_URL') {
         $value = [Environment]::GetEnvironmentVariable($name, 'Process')
         if ($value) { Out-Debug "Process env at start: $name=$value" }
     }
@@ -390,7 +398,8 @@ function Get-BmcTemplateConfig {
         }
         scenarios = [ordered]@{
             Office = [ordered]@{ proxy = 'auto'; nexus = $true }
-            Vpn    = [ordered]@{ proxy = 'auto'; nexus = $true }
+            # The corporate Nexus answers only on the office network.
+            Vpn    = [ordered]@{ proxy = 'auto'; nexus = $false }
             Home   = [ordered]@{ proxy = 'none'; nexus = $false }
         }
         proxy = [ordered]@{
@@ -404,6 +413,12 @@ function Get-BmcTemplateConfig {
         nexus = [ordered]@{
             pypiIndexUrl   = 'https://nexus.corp.example.com/repository/pypi-group/simple'
             npmRegistryUrl = 'https://nexus.corp.example.com/repository/npm-group/'
+        }
+        # Used whenever Nexus is off. These are the tools' own defaults, set explicitly so they
+        # override a Nexus index persisted in uv.toml, pip.ini or a global .npmrc.
+        publicIndex = [ordered]@{
+            pypiIndexUrl   = 'https://pypi.org/simple'
+            npmRegistryUrl = 'https://registry.npmjs.org/'
         }
         git = [ordered]@{
             useCurrentUserCredentials = $true
@@ -662,7 +677,7 @@ function Get-BmcInheritedNexus {
     }
 
     # --- uv / pip index (environment variables take precedence) ---
-    foreach ($var in @('UV_INDEX_URL', 'PIP_INDEX_URL')) {
+    foreach ($var in @('UV_DEFAULT_INDEX', 'UV_INDEX_URL', 'PIP_INDEX_URL')) {
         $candidate = [Environment]::GetEnvironmentVariable($var, 'Process')
         Out-Debug "Nexus inheritance: env $var = '$candidate'"
         if (Test-BmcIsNexusUrl -Url $candidate) { $pypi = $candidate.Trim(); break }
@@ -960,11 +975,85 @@ function Invoke-BmcCli {
 }
 
 # Nexus Index Reconfiguration (pip/uv + npm registries)
+function Get-BmcPublicIndex {
+    <#
+    .SYNOPSIS
+        Returns the public package indexes (PyPI and the npm registry) used whenever Nexus is off:
+        publicIndex.* from the config, or the tools' own defaults for configs written before
+        that section existed.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]
+        $Config
+    )
+
+    $pypi = 'https://pypi.org/simple'
+    $npm  = 'https://registry.npmjs.org/'
+    if ($Config.publicIndex) {
+        if ($Config.publicIndex.pypiIndexUrl)   { $pypi = $Config.publicIndex.pypiIndexUrl }
+        if ($Config.publicIndex.npmRegistryUrl) { $npm  = $Config.publicIndex.npmRegistryUrl }
+    }
+    return [PSCustomObject]@{ PypiIndexUrl = $pypi; NpmRegistryUrl = $npm }
+}
+
+# User-scope environment seams: the only code that touches HKCU\Environment, so tests can mock it.
+function Get-BmcUserEnvironmentVariable {
+    param([Parameter(Mandatory = $true)] [string] $Name)
+    return [Environment]::GetEnvironmentVariable($Name, 'User')
+}
+
+function Set-BmcUserEnvironmentVariable {
+    [System.Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '')]
+    param(
+        [Parameter(Mandatory = $true)] [string] $Name,
+        [AllowNull()] [AllowEmptyString()] [string] $Value
+    )
+    # .NET writes HKCU\Environment and broadcasts WM_SETTINGCHANGE so processes started later
+    # (Explorer, new terminals) inherit the change. $null deletes the variable.
+    $effective = if ([string]::IsNullOrEmpty($Value)) { $null } else { $Value }
+    [Environment]::SetEnvironmentVariable($Name, $effective, 'User')
+}
+
+function Set-BmcIndexVariable {
+    <#
+    .SYNOPSIS
+        Sets (or, with an empty value, removes) an index variable in the current process and in
+        the user environment. The user scope is written only when the value changes, because each
+        write broadcasts a settings change to every top-level window.
+    #>
+    [System.Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '')]
+    param(
+        [Parameter(Mandatory = $true)] [string] $Name,
+        [AllowNull()] [AllowEmptyString()] [string] $Value
+    )
+
+    $effective = if ([string]::IsNullOrEmpty($Value)) { $null } else { $Value }
+    [Environment]::SetEnvironmentVariable($Name, $effective, 'Process')
+
+    $current = Get-BmcUserEnvironmentVariable -Name $Name
+    if ("$current" -ceq "$effective") {
+        Out-Debug "Index env: $Name already '$effective' in the user environment (no write)."
+        return
+    }
+    Set-BmcUserEnvironmentVariable -Name $Name -Value $effective
+    Out-Debug "Index env: $Name = '$effective' (process + user; was '$current' in the user environment)"
+}
+
 function Set-BmcNexusConfig {
     <#
     .SYNOPSIS
-        Points package managers at the corporate Nexus mirrors (enabled) or restores defaults
-        (disabled), driven by the per-scenario 'nexus' boolean and the 'nexus' index URLs.
+        Points uv, pip and npm at the corporate Nexus (enabled) or at the public indexes (disabled).
+    .DESCRIPTION
+        Nexus answers only on the office network, so "disabled" does not mean "clear": it writes
+        the public URLs explicitly. A plain clear would let a Nexus index persisted elsewhere win
+        again (uv.toml, pip.ini, a global .npmrc), and uv/pip would fail on DNS at home.
+        - uv  : UV_DEFAULT_INDEX. Environment variables take precedence over uv.toml, and
+                UV_DEFAULT_INDEX also wins over the legacy UV_INDEX_URL (checked with uv 0.11).
+        - pip : PIP_INDEX_URL (environment variables take precedence over pip.ini).
+        - npm : `npm config set registry <url>` in the user .npmrc.
+        Variables go to the process and to the user environment (see Set-BmcIndexVariable).
+        When Nexus is enabled but a URL is missing from the config, that tool is left to its own
+        configuration (bmc's variable is removed / the registry key is deleted).
     #>
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
@@ -975,44 +1064,55 @@ function Set-BmcNexusConfig {
         [bool] $Enabled
     )
 
-    $nexusAction = if ($Enabled) { 'Point package managers at Nexus' } else { 'Restore default package indexes' }
-    if (-not $PSCmdlet.ShouldProcess('pip/uv/npm index configuration', $nexusAction)) {
+    $nexusAction = if ($Enabled) { 'Point package managers at Nexus' } else { 'Point package managers at the public indexes' }
+    if (-not $PSCmdlet.ShouldProcess('uv/pip/npm index configuration', $nexusAction)) {
         return
     }
 
-    $pypiIndex = $Config.nexus.pypiIndexUrl
-    $npmReg    = $Config.nexus.npmRegistryUrl
-    Out-Debug "Nexus config: enabled=$Enabled, pypiIndexUrl='$pypiIndex', npmRegistryUrl='$npmReg'"
-
-    # --- uv / pip (via UV_INDEX_URL / PIP_INDEX_URL process variables) ---
-    if ($Enabled -and $pypiIndex) {
-        [Environment]::SetEnvironmentVariable('UV_INDEX_URL', $pypiIndex, 'Process')
-        [Environment]::SetEnvironmentVariable('PIP_INDEX_URL', $pypiIndex, 'Process')
-        Out-Debug "Process env set: UV_INDEX_URL=$pypiIndex ; PIP_INDEX_URL=$pypiIndex"
-        Out-Info "Nexus PyPI index set to: $pypiIndex"
+    $public = Get-BmcPublicIndex -Config $Config
+    if ($Enabled) {
+        $pypiIndex = $Config.nexus.pypiIndexUrl
+        $npmReg    = $Config.nexus.npmRegistryUrl
+        $label     = 'Nexus'
     } else {
-        [Environment]::SetEnvironmentVariable('UV_INDEX_URL', $null, 'Process')
-        [Environment]::SetEnvironmentVariable('PIP_INDEX_URL', $null, 'Process')
-        Out-Debug "Process env cleared: UV_INDEX_URL, PIP_INDEX_URL"
-        Out-Info "Nexus PyPI index cleared (using defaults)."
+        $pypiIndex = $public.PypiIndexUrl
+        $npmReg    = $public.NpmRegistryUrl
+        $label     = 'public'
+    }
+    Out-Debug "Index config: nexus=$Enabled -> pypi='$pypiIndex', npm='$npmReg'"
+
+    # --- uv / pip ---
+    # Older bmc versions set UV_INDEX_URL in the process; UV_DEFAULT_INDEX replaces it.
+    [Environment]::SetEnvironmentVariable('UV_INDEX_URL', $null, 'Process')
+    $userLegacy = Get-BmcUserEnvironmentVariable -Name 'UV_INDEX_URL'
+    if ($userLegacy) {
+        Out-Debug "Index env: user UV_INDEX_URL='$userLegacy' is left alone; UV_DEFAULT_INDEX takes precedence over it."
+    }
+
+    Set-BmcIndexVariable -Name 'UV_DEFAULT_INDEX' -Value $pypiIndex
+    Set-BmcIndexVariable -Name 'PIP_INDEX_URL' -Value $pypiIndex
+    if ($pypiIndex) {
+        Out-Info "uv/pip index ($label): $pypiIndex"
+    } else {
+        Out-Warn "Nexus is enabled but nexus.pypiIndexUrl is empty; uv/pip keep their own configuration."
     }
 
     # --- npm registry ---
     $npmAvailable = [bool](Get-Command -Name 'npm' -ErrorAction SilentlyContinue)
-    Out-Debug "Nexus config: npm available: $npmAvailable"
+    Out-Debug "Index config: npm available: $npmAvailable"
     if ($npmAvailable) {
         try {
-            if ($Enabled -and $npmReg) {
+            if ($npmReg) {
                 $exitCode = Invoke-BmcCli -Tool 'npm' -Arguments @('config', 'set', 'registry', $npmReg)
                 if ($exitCode -ne 0) {
                     Out-Warn "npm exited with code $exitCode while setting the registry."
                 } else {
-                    Out-Info "Nexus npm registry set to: $npmReg"
+                    Out-Info "npm registry ($label): $npmReg"
                 }
             } else {
                 # Exit code intentionally ignored: deleting an unset key is not an error.
                 $null = Invoke-BmcCli -Tool 'npm' -Arguments @('config', 'delete', 'registry')
-                Out-Info "Nexus npm registry cleared (using defaults)."
+                Out-Warn "Nexus is enabled but nexus.npmRegistryUrl is empty; npm keeps its own configuration."
             }
         }
         catch {
@@ -1687,7 +1787,7 @@ function Test-BmcToolAccess {
     $route = if ($ProxyUrl) { "via $ProxyUrl" } else { 'direct' }
 
     $pypiTarget = if ($Config.proxy.probeUrl) { $Config.proxy.probeUrl } else { 'https://pypi.org' }
-    $npmTarget  = 'https://registry.npmjs.org/'
+    $npmTarget  = (Get-BmcPublicIndex -Config $Config).NpmRegistryUrl
     if ($NexusEnabled) {
         if ($Config.nexus.pypiIndexUrl)   { $pypiTarget = $Config.nexus.pypiIndexUrl }
         if ($Config.nexus.npmRegistryUrl) { $npmTarget  = $Config.nexus.npmRegistryUrl }
@@ -1956,7 +2056,7 @@ function Get-BmcStatusReport {
     $envVars = @(
         'HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy',
         'ALL_PROXY', 'all_proxy', 'NO_PROXY', 'no_proxy',
-        'UV_INDEX_URL', 'PIP_INDEX_URL'
+        'UV_DEFAULT_INDEX', 'UV_INDEX_URL', 'PIP_INDEX_URL'
     )
     $envMap = [ordered]@{}
     foreach ($name in $envVars) {
@@ -2062,7 +2162,8 @@ function Start-BmcOrchestration {
         [int] $LogLevel = 4,
         [int] $IdleSeconds = 600,
         [int] $SockTimeoutSeconds = 600,
-        [string] $ForceMode,
+        [ValidateSet('Office', 'Home')]
+        [string] $ForceScenario,
         [string] $ConfigPath = $ConfigFilePath,
         [switch] $SkipToolCheck
     )
@@ -2072,7 +2173,7 @@ function Start-BmcOrchestration {
     }
 
     Out-Info "--- BusterMyConnection v$SCRIPT_VERSION ---"
-    Out-Debug "Orchestration: port=$LocalPort, forceMode='$ForceMode', configPath='$ConfigPath', skipToolCheck=$($SkipToolCheck.IsPresent)"
+    Out-Debug "Orchestration: port=$LocalPort, forceScenario='$ForceScenario', configPath='$ConfigPath', skipToolCheck=$($SkipToolCheck.IsPresent)"
 
     # 0. Read the PAC URL first; it is the signal that we are in a corporate environment.
     $pacUrl = Get-BmcPacUrlFromRegistry
@@ -2114,8 +2215,14 @@ function Start-BmcOrchestration {
         'socket timeout (--socktimeout)' = $pxSockTimeout
     }
 
-    $scenario = Get-BmcScenario -Config $config -PacUrl $pacUrl
-    Out-Info "Detected network scenario: $scenario"
+    if ($ForceScenario) {
+        # Forced: detection (and its PAC probe) is skipped entirely.
+        $scenario = $ForceScenario
+        Out-Info "Network scenario forced: $scenario"
+    } else {
+        $scenario = Get-BmcScenario -Config $config -PacUrl $pacUrl
+        Out-Info "Detected network scenario: $scenario"
+    }
     $scenarioConfig = $config.scenarios.$scenario
     Out-Debug "Scenario '$scenario' settings: proxy='$($scenarioConfig.proxy)', nexus=$($scenarioConfig.nexus)"
 
@@ -2127,18 +2234,19 @@ function Start-BmcOrchestration {
         }
     }
 
-    if ($ForceMode -eq 'direct') {
-        Out-Debug "Decision: -Force direct overrides scenario/PAC orchestration."
-        Out-Info "Forced mode: direct."
+    if ($ForceScenario -eq 'Home') {
+        Out-Debug "Decision: -Scenario Home -> Direct Access, public package indexes."
         Enable-BmcDirectAccess
         Set-BmcNexusConfig -Config $config -Enabled $false
         & $checkTools '' $false $SkipToolCheck.IsPresent
         return
     }
 
-    if ($ForceMode -eq 'proxy') {
-        Out-Debug "Decision: -Force proxy overrides scenario/PAC orchestration (PAC may be empty)."
-        Out-Info "Forced mode: proxy."
+    if ($ForceScenario -eq 'Office') {
+        Out-Debug "Decision: -Scenario Office -> start Px without probing the PAC endpoint (PAC may be empty)."
+        if (-not $pacUrl) {
+            Out-Warn "No PAC URL in the registry; Px starts with an empty --pac and relies on its own proxy discovery."
+        }
         $targetPac = if ($pacUrl) { $pacUrl } else { '' }
         $pxBinary = Install-BmcPxProxy
         $pxProcess = Get-BmcRunningPxProcess -TargetPort $LocalPort
@@ -2274,7 +2382,7 @@ function Get-BmcOrchestrationArgument {
         [int] $LogLevel = 4,
         [int] $IdleSeconds = 600,
         [int] $SockTimeoutSeconds = 600,
-        [string] $Mode,
+        [string] $Scenario,
         [string] $ConfigPath,
         [bool] $SkipToolCheck = $false
     )
@@ -2291,7 +2399,10 @@ function Get-BmcOrchestrationArgument {
     if ($bound -contains 'LogLevel')           { $result['LogLevel'] = $LogLevel }
     if ($bound -contains 'IdleSeconds')        { $result['IdleSeconds'] = $IdleSeconds }
     if ($bound -contains 'SockTimeoutSeconds') { $result['SockTimeoutSeconds'] = $SockTimeoutSeconds }
-    if ($Mode)       { $result['ForceMode'] = $Mode.ToLowerInvariant() }
+    # ValidateSet accepts any casing ('office'); pass the canonical name on.
+    if ($Scenario) {
+        $result['ForceScenario'] = if ($Scenario -eq 'Office') { 'Office' } else { 'Home' }
+    }
     if ($ConfigPath) { $result['ConfigPath'] = $ConfigPath }
     return $result
 }
@@ -2351,7 +2462,7 @@ if ($Status) {
     try {
         $orchestrationArgs = Get-BmcOrchestrationArgument -BoundParameter $PSBoundParameters `
             -Port $Port -LogLevel $LogLevel -IdleSeconds $IdleSeconds -SockTimeoutSeconds $SockTimeoutSeconds `
-            -Mode $Mode -ConfigPath $ConfigPath -SkipToolCheck $SkipToolCheck.IsPresent
+            -Scenario $Scenario -ConfigPath $ConfigPath -SkipToolCheck $SkipToolCheck.IsPresent
         Out-Debug "Orchestration arguments: $((($orchestrationArgs.Keys | Sort-Object | ForEach-Object { "$_=$($orchestrationArgs[$_])" }) -join '; '))"
         Start-BmcOrchestration @orchestrationArgs
         Out-Debug "Finished successfully after $($script:BmcDebugClock.ElapsedMilliseconds) ms."

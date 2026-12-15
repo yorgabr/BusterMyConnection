@@ -42,6 +42,10 @@ Describe 'BusterMyConnection (bmc) - Unit Test Suite' {
         Mock Out-Warn {}
         Mock Out-Err {}
         Mock Out-Succ {}
+
+        # Never read or write the developer's real user environment (HKCU\Environment).
+        Mock Get-BmcUserEnvironmentVariable { return $null }
+        Mock Set-BmcUserEnvironmentVariable {}
     }
 
     AfterEach {
@@ -158,7 +162,7 @@ Describe 'BusterMyConnection (bmc) - Unit Test Suite' {
             # or [ordered] dictionary would hide the Windows PowerShell 5.1 Contains(key) failure.
             function New-TestBoundParameter {
                 [CmdletBinding()]
-                param([int] $Port, [int] $LogLevel, [int] $IdleSeconds, [int] $SockTimeoutSeconds, [string] $Mode)
+                param([int] $Port, [int] $LogLevel, [int] $IdleSeconds, [int] $SockTimeoutSeconds, [string] $Scenario)
                 return , $PSBoundParameters
             }
         }
@@ -178,13 +182,13 @@ Describe 'BusterMyConnection (bmc) - Unit Test Suite' {
             $result['LocalPort'] | Should -Be 3128
         }
 
-        It 'Forwards the ones that were bound, plus -Mode (lower-cased) and -ConfigPath' {
-            $bound = New-TestBoundParameter -LogLevel 2 -Mode 'Direct'
+        It 'Forwards the ones that were bound, plus -Scenario (canonical case) and -ConfigPath' {
+            $bound = New-TestBoundParameter -LogLevel 2 -Scenario 'home'
 
-            $result = Get-BmcOrchestrationArgument -BoundParameter $bound -Port 3000 -LogLevel 2 -Mode 'Direct' -ConfigPath 'C:\x\cfg.json' -SkipToolCheck $true
+            $result = Get-BmcOrchestrationArgument -BoundParameter $bound -Port 3000 -LogLevel 2 -Scenario 'home' -ConfigPath 'C:\x\cfg.json' -SkipToolCheck $true
 
             $result['LogLevel']      | Should -Be 2
-            $result['ForceMode']     | Should -Be 'direct'
+            $result['ForceScenario'] | Should -BeExactly 'Home'
             $result['ConfigPath']    | Should -Be 'C:\x\cfg.json'
             $result['SkipToolCheck'] | Should -Be $true
             $result['LocalPort']     | Should -Be 3000
@@ -328,13 +332,19 @@ Describe 'BusterMyConnection (bmc) - Unit Test Suite' {
             { & $script:bmcScript -Bogus } | Should -Throw
         }
 
-        It 'Rejects an invalid -Mode value' {
-            { & $script:bmcScript -Mode 'Sideways' } | Should -Throw
+        It 'Rejects an invalid -Scenario value' {
+            { & $script:bmcScript -Scenario 'Vpn' } | Should -Throw
         }
 
-        It 'Accepts the legacy -Force alias and the positional status form' {
+        It 'Offers -Scenario with exactly Office and Home, and no longer -Mode' {
             $command = Get-Command -Name $script:bmcScript
-            $command.Parameters['Mode'].Aliases | Should -Contain 'Force'
+            $values = $command.Parameters['Scenario'].Attributes | Where-Object { $_ -is [System.Management.Automation.ValidateSetAttribute] }
+            $values.ValidValues | Should -Be @('Office', 'Home')
+            $command.Parameters.ContainsKey('Mode') | Should -Be $false
+        }
+
+        It 'Still accepts the positional status form' {
+            $command = Get-Command -Name $script:bmcScript
             $command.Parameters['Command'].Attributes.ValidValues | Should -Contain 'status'
         }
     }
@@ -349,6 +359,10 @@ Describe 'BusterMyConnection (bmc) - Unit Test Suite' {
             $cfg = Get-BmcConfig -Path $missing
             $cfg.tools | Should -Contain 'Scoop'
             $cfg.scenarios.Home.proxy | Should -Be 'none'
+            # Nexus answers only on the office network.
+            $cfg.scenarios.Office.nexus | Should -Be $true
+            $cfg.scenarios.Vpn.nexus    | Should -Be $false
+            $cfg.scenarios.Home.nexus   | Should -Be $false
         }
 
         It 'Loads and parses an on-disk config file' {
@@ -446,6 +460,22 @@ Describe 'BusterMyConnection (bmc) - Unit Test Suite' {
     }
 
     Context 'Get-BmcInheritedNexus (primary discovery)' {
+        BeforeEach {
+            # A machine where bmc already ran in the office has UV_DEFAULT_INDEX/PIP_INDEX_URL
+            # pointing at Nexus in every new shell; hide them so they cannot bleed into the tests.
+            $script:savedIndexEnv = @{}
+            foreach ($name in 'UV_DEFAULT_INDEX', 'UV_INDEX_URL', 'PIP_INDEX_URL') {
+                $script:savedIndexEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+                [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+            }
+        }
+
+        AfterEach {
+            foreach ($name in $script:savedIndexEnv.Keys) {
+                [Environment]::SetEnvironmentVariable($name, $script:savedIndexEnv[$name], 'Process')
+            }
+        }
+
         It 'Inherits a Nexus npm registry from npm config' {
             Mock Get-Command { return [PSCustomObject]@{ Name = 'npm' } } -ParameterFilter { $Name -eq 'npm' }
             Mock Get-Command { return $null } -ParameterFilter { $Name -eq 'pip' }
@@ -467,6 +497,17 @@ Describe 'BusterMyConnection (bmc) - Unit Test Suite' {
 
             $result = Get-BmcInheritedNexus
             $result.NpmRegistryUrl | Should -BeNullOrEmpty
+        }
+
+        It 'Inherits a Nexus PyPI index from the UV_DEFAULT_INDEX environment variable' {
+            Mock Get-Command { return $null } -ParameterFilter { $Name -in @('npm', 'pip') }
+            [Environment]::SetEnvironmentVariable('UV_DEFAULT_INDEX', 'http://nexus.corp.example.com:8180/nexus/repository/pypi-group/simple', 'Process')
+            try {
+                (Get-BmcInheritedNexus).PypiIndexUrl | Should -Be 'http://nexus.corp.example.com:8180/nexus/repository/pypi-group/simple'
+            }
+            finally {
+                [Environment]::SetEnvironmentVariable('UV_DEFAULT_INDEX', $null, 'Process')
+            }
         }
 
         It 'Inherits a Nexus PyPI index from the UV_INDEX_URL environment variable' {
@@ -1098,16 +1139,87 @@ Describe 'BusterMyConnection (bmc) - Unit Test Suite' {
             Mock Get-Command { return $null } -ParameterFilter { $Name -eq 'npm' }
         }
 
-        It 'Sets UV/PIP index variables when enabled' {
-            Set-BmcNexusConfig -Config $script:cfg -Enabled $true
-            [Environment]::GetEnvironmentVariable('UV_INDEX_URL', 'Process')  | Should -Be $script:cfg.nexus.pypiIndexUrl
-            [Environment]::GetEnvironmentVariable('PIP_INDEX_URL', 'Process') | Should -Be $script:cfg.nexus.pypiIndexUrl
+        AfterEach {
+            foreach ($name in 'UV_DEFAULT_INDEX', 'UV_INDEX_URL', 'PIP_INDEX_URL') {
+                [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+            }
         }
 
-        It 'Clears UV/PIP index variables when disabled' {
-            [Environment]::SetEnvironmentVariable('UV_INDEX_URL', 'http://old', 'Process')
+        It 'Points uv and pip at Nexus in the process and the user environment when enabled' {
+            Set-BmcNexusConfig -Config $script:cfg -Enabled $true
+
+            $nexus = $script:cfg.nexus.pypiIndexUrl
+            [Environment]::GetEnvironmentVariable('UV_DEFAULT_INDEX', 'Process') | Should -Be $nexus
+            [Environment]::GetEnvironmentVariable('PIP_INDEX_URL', 'Process')    | Should -Be $nexus
+            Should -Invoke Set-BmcUserEnvironmentVariable -Times 1 -Exactly -ParameterFilter { $Name -eq 'UV_DEFAULT_INDEX' -and $Value -eq $nexus }
+            Should -Invoke Set-BmcUserEnvironmentVariable -Times 1 -Exactly -ParameterFilter { $Name -eq 'PIP_INDEX_URL' -and $Value -eq $nexus }
+        }
+
+        It 'Points uv and pip explicitly at PyPI when disabled (a plain clear would let uv.toml win)' {
             Set-BmcNexusConfig -Config $script:cfg -Enabled $false
+
+            [Environment]::GetEnvironmentVariable('UV_DEFAULT_INDEX', 'Process') | Should -Be 'https://pypi.org/simple'
+            [Environment]::GetEnvironmentVariable('PIP_INDEX_URL', 'Process')    | Should -Be 'https://pypi.org/simple'
+            Should -Invoke Set-BmcUserEnvironmentVariable -Times 1 -Exactly -ParameterFilter { $Name -eq 'UV_DEFAULT_INDEX' -and $Value -eq 'https://pypi.org/simple' }
+        }
+
+        It 'Uses publicIndex from the config when present' {
+            $script:cfg.publicIndex.pypiIndexUrl = 'https://mirror.example.org/simple'
+
+            Set-BmcNexusConfig -Config $script:cfg -Enabled $false
+
+            [Environment]::GetEnvironmentVariable('UV_DEFAULT_INDEX', 'Process') | Should -Be 'https://mirror.example.org/simple'
+        }
+
+        It 'Falls back to the built-in public URLs for configs without publicIndex' {
+            $legacy = '{ "nexus": { "pypiIndexUrl": "https://nexus.corp.example.com/simple" } }' | ConvertFrom-Json
+
+            Set-BmcNexusConfig -Config $legacy -Enabled $false
+
+            [Environment]::GetEnvironmentVariable('UV_DEFAULT_INDEX', 'Process') | Should -Be 'https://pypi.org/simple'
+        }
+
+        It 'Removes the legacy process UV_INDEX_URL set by older bmc versions' {
+            [Environment]::SetEnvironmentVariable('UV_INDEX_URL', 'http://old', 'Process')
+
+            Set-BmcNexusConfig -Config $script:cfg -Enabled $false
+
             [Environment]::GetEnvironmentVariable('UV_INDEX_URL', 'Process') | Should -BeNullOrEmpty
+        }
+
+        It 'Does not rewrite the user environment when the value is already right' {
+            Mock Get-BmcUserEnvironmentVariable { return 'https://pypi.org/simple' } -ParameterFilter { $Name -in @('UV_DEFAULT_INDEX', 'PIP_INDEX_URL') }
+
+            Set-BmcNexusConfig -Config $script:cfg -Enabled $false
+
+            Should -Invoke Set-BmcUserEnvironmentVariable -Times 0 -Exactly
+        }
+
+        It 'Leaves uv/pip to their own configuration and warns when Nexus is on but the URL is empty' {
+            $script:cfg.nexus.pypiIndexUrl = ''
+            Mock Get-BmcUserEnvironmentVariable { return 'https://nexus.corp.example.com/simple' } -ParameterFilter { $Name -eq 'UV_DEFAULT_INDEX' }
+
+            Set-BmcNexusConfig -Config $script:cfg -Enabled $true
+
+            [Environment]::GetEnvironmentVariable('UV_DEFAULT_INDEX', 'Process') | Should -BeNullOrEmpty
+            Should -Invoke Set-BmcUserEnvironmentVariable -Times 1 -Exactly -ParameterFilter { $Name -eq 'UV_DEFAULT_INDEX' -and -not $Value }
+            Should -Invoke Out-Warn -Times 1 -Exactly
+        }
+
+        It 'Changes nothing under -WhatIf' {
+            Set-BmcNexusConfig -Config $script:cfg -Enabled $false -WhatIf *>&1 | Out-Null
+
+            [Environment]::GetEnvironmentVariable('UV_DEFAULT_INDEX', 'Process') | Should -BeNullOrEmpty
+            Should -Invoke Set-BmcUserEnvironmentVariable -Times 0 -Exactly
+        }
+    }
+
+    Context 'Get-BmcPublicIndex' {
+        It 'Returns the tools defaults when the config has no publicIndex section' {
+            $result = Get-BmcPublicIndex -Config ([PSCustomObject]@{})
+
+            $result.PypiIndexUrl   | Should -Be 'https://pypi.org/simple'
+            $result.NpmRegistryUrl | Should -Be 'https://registry.npmjs.org/'
         }
     }
 
@@ -1135,8 +1247,18 @@ Describe 'BusterMyConnection (bmc) - Unit Test Suite' {
             Should -Invoke Invoke-BmcCli -Times 0 -Exactly
         }
 
-        It 'Restores the default npm registry when disabled' {
+        It 'Sets the public npm registry explicitly when disabled' {
             Set-BmcNexusConfig -Config $script:cfg -Enabled $false
+
+            Should -Invoke Invoke-BmcCli -Times 1 -Exactly -ParameterFilter {
+                $Tool -eq 'npm' -and ($Arguments -join ' ') -eq 'config set registry https://registry.npmjs.org/'
+            }
+        }
+
+        It 'Deletes the npm registry key when Nexus is on but its URL is empty' {
+            $script:cfg.nexus.npmRegistryUrl = ''
+
+            Set-BmcNexusConfig -Config $script:cfg -Enabled $true
 
             Should -Invoke Invoke-BmcCli -Times 1 -Exactly -ParameterFilter {
                 $Tool -eq 'npm' -and ($Arguments -join ' ') -eq 'config delete registry'
@@ -1447,25 +1569,32 @@ Describe 'BusterMyConnection (bmc) - Unit Test Suite' {
             }
         }
 
-        It 'Supports forcing direct mode via -ForceMode direct' {
+        It 'Forced Home: Direct Access with public indexes, without running detection' {
             Mock Enable-BmcDirectAccess {}
 
-            Start-BmcOrchestration -LocalPort 3128 -ForceMode 'direct'
+            Start-BmcOrchestration -LocalPort 3128 -ForceScenario 'Home'
 
+            Should -Invoke Get-BmcScenario -Times 0 -Exactly
             Should -Invoke Enable-BmcDirectAccess -Exactly 1
             Should -Invoke Set-BmcNexusConfig -Times 1 -Exactly -ParameterFilter { $Enabled -eq $false }
         }
 
-        It 'Supports forcing proxy mode via -ForceMode proxy' {
+        It 'Forced Office: Px and Nexus even without PAC, without running detection' {
             Mock Get-BmcPacUrlFromRegistry { return $null }
             Mock Install-BmcPxProxy { return 'C:\scoop\apps\px\current\px.exe' }
             Mock Get-BmcRunningPxProcess { return [PSCustomObject]@{ Id = 1010 } }
             Mock Restore-BmcProxyEnvironment {}
 
-            Start-BmcOrchestration -LocalPort 3128 -ForceMode 'proxy'
+            Start-BmcOrchestration -LocalPort 3128 -ForceScenario 'Office'
 
+            Should -Invoke Get-BmcScenario -Times 0 -Exactly
             Should -Invoke Restore-BmcProxyEnvironment -Exactly 1
             Should -Invoke Set-BmcNexusConfig -Times 1 -Exactly -ParameterFilter { $Enabled -eq $true }
+            Should -Invoke Out-Warn -ParameterFilter { $Message -like 'No PAC URL in the registry*' }
+        }
+
+        It 'Rejects a forced scenario other than Office or Home' {
+            { Start-BmcOrchestration -LocalPort 3128 -ForceScenario 'Vpn' } | Should -Throw
         }
 
         It 'Checks tool access through the local proxy after configuring the environment' {
