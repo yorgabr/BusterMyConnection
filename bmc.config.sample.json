@@ -23,7 +23,7 @@
     "probeUrl": "https://pypi.org"
   },
   "nexus": {
-    "pypiIndexUrl": "http://nexus.bndes.net:8180/nexus/repository/pypi-proxy/simple",
+    "pypiIndexUrl": "http://nexus.bndes.net:8180/nexus/repository/pypi-all/simple",
     "npmRegistryUrl": "http://nexus.bndes.net:8180/nexus/repository/npm-group/"
   },
   "git": {
