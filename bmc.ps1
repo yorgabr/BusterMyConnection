@@ -2,7 +2,7 @@
 
 <#PSScriptInfo
 
-.VERSION 4.0.0
+.VERSION 4.0.1
 .AUTHOR Yorga Babuscan
 .COMPANYNAME Yorga Babuscan
 .COPYRIGHT (c) Yorga Babuscan <yorgabr@gmail.com>. All rights reserved.
@@ -178,7 +178,7 @@ param(
 )
 
 # Global Constants & Paths
-$SCRIPT_VERSION = '4.0.0'
+$SCRIPT_VERSION = '4.0.1'
 $BmcAppDataPath = Join-Path -Path $env:LOCALAPPDATA -ChildPath 'bmc'
 $StateFilePath   = Join-Path -Path $BmcAppDataPath -ChildPath 'state.json'
 $ConfigFilePath  = Join-Path -Path $BmcAppDataPath -ChildPath 'bmc.config.json'
@@ -405,7 +405,6 @@ function Get-BmcTemplateConfig {
         proxy = [ordered]@{
             overrideUrl        = 'http://127.0.0.1:3128'
             noProxy            = 'localhost,127.0.0.1,.corp.example.com'
-            probeUrl           = 'https://pypi.org'
             logLevel           = 4
             idleSeconds        = 600
             sockTimeoutSeconds = 600
@@ -426,6 +425,8 @@ function Get-BmcTemplateConfig {
         probes = [ordered]@{
             git   = 'https://github.com/octocat/Hello-World.git'
             scoop = 'https://github.com'
+            # Project page requested from the active PyPI index (PEP 503: <index>/<project>/).
+            pypiPackage = 'pip'
         }
         tools = @('Git', 'Scoop', 'Uv', 'Npm', 'Environment')
     }
@@ -1490,15 +1491,76 @@ function Write-BmcPxStateDebug {
 }
 
 # Health Checks
+function Get-BmcHttpVerdict {
+    <#
+    .SYNOPSIS
+        Classifies an HTTP status code for a probe. Returns Success and Detail.
+    .DESCRIPTION
+        Reachability mode (default): any answer proves the server is reachable, except 407 and
+        502/503/504, which come from a proxy or a failed upstream.
+        Strict mode (-RequireOk): only 2xx counts. Use it when the probe requests the resource the
+        tool itself needs, so a 404 (wrong repository or path) or 401/403 (credentials) is reported
+        as the failure it is. Redirects never reach here: WebRequest follows them.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]
+        [int] $StatusCode,
+
+        [switch] $RequireOk
+    )
+
+    $reason = switch ($StatusCode) {
+        401     { ' (authentication required)' }
+        403     { ' (forbidden)' }
+        404     { ' (not found)' }
+        407     { ' (proxy authentication required)' }
+        { $_ -in 502, 503, 504 } { ' (proxy or upstream failure)' }
+        default { '' }
+    }
+
+    if ($StatusCode -ge 200 -and $StatusCode -lt 300) {
+        $success = $true
+    }
+    elseif ($RequireOk) {
+        $success = $false
+    }
+    else {
+        $success = $StatusCode -notin 407, 502, 503, 504
+    }
+
+    return [PSCustomObject]@{ Success = $success; Detail = "HTTP $StatusCode$reason" }
+}
+
+function Get-BmcIndexProbeUrl {
+    <#
+    .SYNOPSIS
+        Builds the PEP 503 project-page URL (<index>/<project>/) that pip and uv request first.
+    .DESCRIPTION
+        The index root (<index>/ alone) is not a page the tools need, and repository managers do
+        not always serve it, so probing it says nothing about whether installs will work.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]
+        [string] $IndexUrl,
+
+        [string] $Package = 'pip'
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Package)) { $Package = 'pip' }
+    return '{0}/{1}/' -f $IndexUrl.TrimEnd('/'), $Package.Trim('/')
+}
+
 function Test-BmcHttpAccess {
     <#
     .SYNOPSIS
         HEAD request that reports whether a URL answers, optionally through a proxy.
     .DESCRIPTION
-        Any HTTP answer counts as network reachability (a server that replies 404/405 to HEAD is
-        reachable), except 407 and 502/503/504, which indicate a proxy or upstream failure.
-        Without -ProxyUrl the request goes direct (no system/PAC proxy), so it measures what the
-        local network itself can reach. Returns Success, Detail and ElapsedMs.
+        By default any HTTP answer counts as network reachability (a server that replies 404/405
+        to HEAD is reachable), except 407 and 502/503/504. With -RequireOk only 2xx counts (see
+        Get-BmcHttpVerdict). Without -ProxyUrl the request goes direct (no system/PAC proxy), so it
+        measures what the local network itself can reach. Returns Success, Detail and ElapsedMs.
+    .PARAMETER Method
+        HEAD (default) or GET. GET reads only the status and headers; the body is not downloaded.
     #>
     param(
         [Parameter(Mandatory = $true)]
@@ -1506,7 +1568,12 @@ function Test-BmcHttpAccess {
 
         [string] $ProxyUrl,
 
-        [int] $TimeoutSeconds = 10
+        [int] $TimeoutSeconds = 10,
+
+        [ValidateSet('HEAD', 'GET')]
+        [string] $Method = 'HEAD',
+
+        [switch] $RequireOk
     )
 
     $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
@@ -1520,9 +1587,9 @@ function Test-BmcHttpAccess {
 
         $request = [System.Net.WebRequest]::Create($Url)
         $request.Timeout = $TimeoutSeconds * 1000
-        $request.Method = 'HEAD'
+        $request.Method = $Method
         $route = if ($ProxyUrl) { "via proxy $ProxyUrl" } else { 'direct (no proxy)' }
-        Out-Debug "HTTP probe: HEAD $Url $route, timeout ${TimeoutSeconds}s"
+        Out-Debug "HTTP probe: $Method $Url $route, timeout ${TimeoutSeconds}s, requireOk=$($RequireOk.IsPresent)"
         if ($ProxyUrl) {
             $webProxy = New-Object System.Net.WebProxy($ProxyUrl, $false)
             $webProxy.UseDefaultCredentials = $true
@@ -1532,21 +1599,20 @@ function Test-BmcHttpAccess {
         }
 
         $response = $request.GetResponse()
-        $detail = "HTTP $([int]$response.StatusCode)"
+        $statusCode = [int]$response.StatusCode
         $response.Close()
-        $success = $true
+        $verdict = Get-BmcHttpVerdict -StatusCode $statusCode -RequireOk:$RequireOk
+        $success = $verdict.Success
+        $detail  = $verdict.Detail
     }
     catch [System.Net.WebException] {
         $webResponse = $_.Exception.Response
         if ($webResponse) {
             $statusCode = [int]$webResponse.StatusCode
             $webResponse.Close()
-            if ($statusCode -in 407, 502, 503, 504) {
-                $detail = "HTTP $statusCode (proxy or upstream failure)"
-            } else {
-                $success = $true
-                $detail = "HTTP $statusCode"
-            }
+            $verdict = Get-BmcHttpVerdict -StatusCode $statusCode -RequireOk:$RequireOk
+            $success = $verdict.Success
+            $detail  = $verdict.Detail
         } else {
             $detail = $_.Exception.Message
         }
@@ -1758,8 +1824,9 @@ function Test-BmcToolAccess {
     .DESCRIPTION
         - Git : git ls-remote against probes.git (uses the global http.proxy just configured).
         - npm : npm ping against the active registry (Nexus when enabled, public otherwise).
-        - uv  : HTTP probe of the active PyPI index. uv has no ping command; it honours the
-                HTTP(S)_PROXY process variables, which the probe reproduces with -ProxyUrl.
+        - uv  : GET of a project page (probes.pypiPackage, default pip) on the active PyPI index,
+                the same <index>/<project>/ request uv makes first; only 2xx counts. uv has no ping
+                command; it honours HTTP(S)_PROXY, which the probe reproduces with -ProxyUrl.
         - Scoop: HTTP probe of probes.scoop through the same proxy Scoop is configured with
                 (Scoop has no connectivity command and `scoop update` would change state).
         Read-only: nothing is installed or modified.
@@ -1786,16 +1853,19 @@ function Test-BmcToolAccess {
 
     $route = if ($ProxyUrl) { "via $ProxyUrl" } else { 'direct' }
 
-    $pypiTarget = if ($Config.proxy.probeUrl) { $Config.proxy.probeUrl } else { 'https://pypi.org' }
-    $npmTarget  = (Get-BmcPublicIndex -Config $Config).NpmRegistryUrl
+    # The index uv actually uses: the same choice Set-BmcNexusConfig makes.
+    $public     = Get-BmcPublicIndex -Config $Config
+    $pypiTarget = $public.PypiIndexUrl
+    $npmTarget  = $public.NpmRegistryUrl
     if ($NexusEnabled) {
         if ($Config.nexus.pypiIndexUrl)   { $pypiTarget = $Config.nexus.pypiIndexUrl }
         if ($Config.nexus.npmRegistryUrl) { $npmTarget  = $Config.nexus.npmRegistryUrl }
     }
+    $pypiProbe   = Get-BmcIndexProbeUrl -IndexUrl $pypiTarget -Package $Config.probes.pypiPackage
     $gitTarget   = if ($Config.probes.git)   { $Config.probes.git }   else { 'https://github.com/octocat/Hello-World.git' }
     $scoopTarget = if ($Config.probes.scoop) { $Config.probes.scoop } else { 'https://github.com' }
 
-    Out-Debug "Tool access targets: git='$gitTarget', npm='$npmTarget', uv(pypi)='$pypiTarget', scoop='$scoopTarget' (nexus=$NexusEnabled, route $route, timeout ${TimeoutSeconds}s)"
+    Out-Debug "Tool access targets: git='$gitTarget', npm='$npmTarget', uv(pypi)='$pypiProbe', scoop='$scoopTarget' (nexus=$NexusEnabled, route $route, timeout ${TimeoutSeconds}s)"
 
     # One probe description per available tool, in the order the results are reported.
     $probes = New-Object System.Collections.Generic.List[object]
@@ -1809,10 +1879,10 @@ function Test-BmcToolAccess {
             'ping', '--registry', $npmTarget, '--fetch-retries=0', "--fetch-timeout=$($TimeoutSeconds * 1000)") })
     }
     if (Get-Command -Name 'uv' -ErrorAction SilentlyContinue) {
-        $probes.Add([PSCustomObject]@{ Tool = 'uv'; Target = $pypiTarget; Kind = 'Http'; ProxyUrl = $ProxyUrl; TimeoutSeconds = $TimeoutSeconds })
+        $probes.Add([PSCustomObject]@{ Tool = 'uv'; Target = $pypiProbe; Kind = 'Http'; Method = 'GET'; RequireOk = $true; ProxyUrl = $ProxyUrl; TimeoutSeconds = $TimeoutSeconds })
     }
     if (Get-Command -Name 'scoop' -ErrorAction SilentlyContinue) {
-        $probes.Add([PSCustomObject]@{ Tool = 'Scoop'; Target = $scoopTarget; Kind = 'Http'; ProxyUrl = $ProxyUrl; TimeoutSeconds = $TimeoutSeconds })
+        $probes.Add([PSCustomObject]@{ Tool = 'Scoop'; Target = $scoopTarget; Kind = 'Http'; Method = 'HEAD'; RequireOk = $false; ProxyUrl = $ProxyUrl; TimeoutSeconds = $TimeoutSeconds })
     }
 
     # Runs in a separate runspace: it may only use its argument and the functions listed below.
@@ -1831,7 +1901,8 @@ function Test-BmcToolAccess {
             [PSCustomObject]@{ Success = ($exitCode -eq 0); Detail = $detail; ElapsedMs = $stopwatch.ElapsedMilliseconds }
         }
         else {
-            $probe = Test-BmcHttpAccess -Url $Probe.Target -ProxyUrl $Probe.ProxyUrl -TimeoutSeconds $Probe.TimeoutSeconds
+            $probe = Test-BmcHttpAccess -Url $Probe.Target -ProxyUrl $Probe.ProxyUrl -TimeoutSeconds $Probe.TimeoutSeconds `
+                -Method $Probe.Method -RequireOk:([bool]$Probe.RequireOk)
             [PSCustomObject]@{ Success = $probe.Success; Detail = "$($probe.Detail) [HTTP probe]"; ElapsedMs = $probe.ElapsedMs }
         }
     }
@@ -1849,7 +1920,7 @@ function Test-BmcToolAccess {
         # git and npm do not bound with their own timeouts.
         $runs = Invoke-BmcParallel -ScriptBlock $probeWorker -InputObject $probes.ToArray() `
             -ThrottleLimit $ThrottleLimit -TimeoutSeconds (($TimeoutSeconds * 2) + 10) `
-            -FunctionName @('Invoke-BmcCli', 'Test-BmcHttpAccess', 'Test-BmcDebugMode', 'Out-Debug', 'Hide-BmcSecret',
+            -FunctionName @('Invoke-BmcCli', 'Test-BmcHttpAccess', 'Get-BmcHttpVerdict', 'Test-BmcDebugMode', 'Out-Debug', 'Hide-BmcSecret',
                 'Out-Info', 'Out-Warn', 'Out-Err', 'Out-Succ')
     }
     finally {

@@ -740,6 +740,48 @@ Describe 'BusterMyConnection (bmc) - Unit Test Suite' {
         }
     }
 
+    Context 'Get-BmcHttpVerdict' {
+        It 'Counts <Code> as <Expected> in reachability mode' -TestCases @(
+            @{ Code = 200; Expected = $true }
+            @{ Code = 404; Expected = $true }
+            @{ Code = 405; Expected = $true }
+            @{ Code = 407; Expected = $false }
+            @{ Code = 502; Expected = $false }
+        ) {
+            (Get-BmcHttpVerdict -StatusCode $Code).Success | Should -Be $Expected
+        }
+
+        It 'Counts <Code> as <Expected> in strict mode' -TestCases @(
+            @{ Code = 200; Expected = $true }
+            @{ Code = 204; Expected = $true }
+            @{ Code = 401; Expected = $false }
+            @{ Code = 403; Expected = $false }
+            @{ Code = 404; Expected = $false }
+            @{ Code = 503; Expected = $false }
+        ) {
+            (Get-BmcHttpVerdict -StatusCode $Code -RequireOk).Success | Should -Be $Expected
+        }
+
+        It 'Explains the status in the detail' {
+            (Get-BmcHttpVerdict -StatusCode 404 -RequireOk).Detail | Should -Be 'HTTP 404 (not found)'
+            (Get-BmcHttpVerdict -StatusCode 200).Detail            | Should -Be 'HTTP 200'
+        }
+    }
+
+    Context 'Get-BmcIndexProbeUrl' {
+        It 'Builds <index>/<project>/ with or without a trailing slash on the index' -TestCases @(
+            @{ Index = 'http://nexus.corp.example.com:8180/nexus/repository/pypi-all/simple'  }
+            @{ Index = 'http://nexus.corp.example.com:8180/nexus/repository/pypi-all/simple/' }
+        ) {
+            Get-BmcIndexProbeUrl -IndexUrl $Index -Package 'pip' |
+                Should -Be 'http://nexus.corp.example.com:8180/nexus/repository/pypi-all/simple/pip/'
+        }
+
+        It 'Defaults to the pip project when no package is configured' {
+            Get-BmcIndexProbeUrl -IndexUrl 'https://pypi.org/simple' -Package $null | Should -Be 'https://pypi.org/simple/pip/'
+        }
+    }
+
     Context 'Test-BmcToolAccess' {
         # -ThrottleLimit 1 keeps the probes in this runspace: Pester mocks do not reach the
         # separate runspaces that the parallel path uses.
@@ -761,8 +803,10 @@ Describe 'BusterMyConnection (bmc) - Unit Test Suite' {
             Should -Invoke Invoke-BmcCli -Times 1 -Exactly -ParameterFilter {
                 $Tool -eq 'npm' -and $Arguments[0] -eq 'ping' -and $Arguments -contains 'https://registry.npmjs.org/'
             }
+            # uv: a real project page on the public index, and only 2xx counts.
             Should -Invoke Test-BmcHttpAccess -Times 1 -Exactly -ParameterFilter {
-                $Url -eq 'https://pypi.org' -and $ProxyUrl -eq 'http://127.0.0.1:3128'
+                $Url -eq 'https://pypi.org/simple/pip/' -and $ProxyUrl -eq 'http://127.0.0.1:3128' -and
+                $Method -eq 'GET' -and $RequireOk
             }
             Should -Invoke Test-BmcHttpAccess -Times 1 -Exactly -ParameterFilter {
                 $Url -eq 'https://github.com' -and $ProxyUrl -eq 'http://127.0.0.1:3128'
@@ -776,8 +820,26 @@ Describe 'BusterMyConnection (bmc) - Unit Test Suite' {
                 $Tool -eq 'npm' -and $Arguments -contains 'https://nexus.corp.example.com/repository/npm-group/'
             }
             Should -Invoke Test-BmcHttpAccess -Times 1 -Exactly -ParameterFilter {
-                $Url -eq 'https://nexus.corp.example.com/repository/pypi-group/simple'
+                $Url -eq 'https://nexus.corp.example.com/repository/pypi-group/simple/pip/' -and $RequireOk
             }
+        }
+
+        It 'Keeps the Scoop probe in reachability mode' {
+            $null = Test-BmcToolAccess -Config $script:cfg -ProxyUrl '' -ThrottleLimit 1
+
+            Should -Invoke Test-BmcHttpAccess -Times 1 -Exactly -ParameterFilter {
+                $Url -eq 'https://github.com' -and $Method -eq 'HEAD' -and -not $RequireOk
+            }
+        }
+
+        It 'Reports uv as failed when its index answers 404' {
+            Mock Test-BmcHttpAccess { return [PSCustomObject]@{ Success = $false; Detail = 'HTTP 404 (not found)'; ElapsedMs = 5 } } -ParameterFilter { $RequireOk }
+
+            $results = Test-BmcToolAccess -Config $script:cfg -NexusEnabled $true -ThrottleLimit 1
+
+            $uv = $results | Where-Object { $_.Tool -eq 'uv' }
+            $uv.Success | Should -Be $false
+            $uv.Detail  | Should -Match '404'
         }
 
         It 'Probes without proxy in Direct Access' {
